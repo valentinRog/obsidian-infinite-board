@@ -55,17 +55,21 @@ class InfiniteCanvasView extends ItemView {
 
 	private strokes: Point[][] = [];
 	private current: Point[] | null = null;
+	private lastPointerPos: { x: number; y: number } | null = null;
 
 	private offsetX = 0;
 	private offsetY = 0;
 
-	private isPanning = false;
-	private panStartX = 0;
-	private panStartY = 0;
+	// Mode Pan "Toggle" (Espace pour activer, Espace pour désactiver)
+	private isTogglePanning = false;
+	private panAnchorX = 0;
+	private panAnchorY = 0;
 	private panStartOffsetX = 0;
 	private panStartOffsetY = 0;
 
 	private isDrawing = false;
+	private isErasing = false;
+	private eraserRadius = 14;
 	private rafId: number | null = null;
 	private dpr = 1;
 
@@ -114,7 +118,6 @@ class InfiniteCanvasView extends ItemView {
 			ro.disconnect();
 		});
 
-		// Resize initial différé : la sidebar n'est pas encore layoutée à onOpen
 		this.scheduleResize();
 
 		this.registerDomEvent(this.canvas, 'pointerdown', this.onPointerDown);
@@ -123,7 +126,6 @@ class InfiniteCanvasView extends ItemView {
 		this.registerDomEvent(this.canvas, 'pointercancel', this.onPointerUp);
 		this.registerDomEvent(this.canvas, 'pointerleave', this.onPointerUp);
 
-		// Empêche l'autoscroll du middle-click et le menu contextuel
 		this.registerDomEvent(this.canvas, 'mousedown', (e) => {
 			if (e.button === 1) e.preventDefault();
 		});
@@ -134,14 +136,36 @@ class InfiniteCanvasView extends ItemView {
 			e.preventDefault();
 		});
 
-		// Ctrl+Shift+C : clear
+		// Gestion clavier : Espace (Toggle Pan) et Ctrl+Shift+C (Clear)
 		this.registerDomEvent(this.canvas, 'keydown', (e) => {
+			if (e.code === 'Space') {
+				e.preventDefault();
+				if (e.repeat) return;
+
+				this.isTogglePanning = !this.isTogglePanning;
+				if (this.isTogglePanning) {
+					const rect = this.canvas.getBoundingClientRect();
+					this.panAnchorX =
+						this.lastPointerPos?.x ?? rect.left + rect.width / 2;
+					this.panAnchorY =
+						this.lastPointerPos?.y ?? rect.top + rect.height / 2;
+					this.panStartOffsetX = this.offsetX;
+					this.panStartOffsetY = this.offsetY;
+					this.canvas.addClass('panning');
+				} else {
+					this.canvas.removeClass('panning');
+				}
+				this.scheduleRedraw();
+				return;
+			}
+
 			if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') {
 				this.clearAll();
 			}
 		});
 
 		this.canvas.tabIndex = 0;
+		this.canvas.focus();
 	}
 
 	async onClose(): Promise<void> {
@@ -163,10 +187,6 @@ class InfiniteCanvasView extends ItemView {
 			window.clearTimeout(timeout);
 		});
 	}
-
-	// ---------------------------------------------------------------------------
-	// Cache
-	// ---------------------------------------------------------------------------
 
 	private makeCache(w: number, h: number): HTMLCanvasElement {
 		const c = createEl('canvas');
@@ -298,9 +318,56 @@ class InfiniteCanvasView extends ItemView {
 		this.scheduleRedraw();
 	}
 
-	// ---------------------------------------------------------------------------
-	// Layout
-	// ---------------------------------------------------------------------------
+	private eraseAt(worldX: number, worldY: number): void {
+		const r2 = this.eraserRadius * this.eraserRadius;
+		const initialLen = this.strokes.length;
+
+		this.strokes = this.strokes.filter((stroke) => {
+			for (let i = 0; i < stroke.length; i++) {
+				const p = stroke[i]!;
+				const dx = p.x - worldX;
+				const dy = p.y - worldY;
+				if (dx * dx + dy * dy <= r2) return false;
+				if (i > 0) {
+					const prev = stroke[i - 1]!;
+					if (
+						this.distToSegmentSquared(
+							worldX,
+							worldY,
+							prev.x,
+							prev.y,
+							p.x,
+							p.y,
+						) <= r2
+					) {
+						return false;
+					}
+				}
+			}
+			return true;
+		});
+
+		if (this.strokes.length !== initialLen) {
+			this.rebuildCacheFromStrokes();
+		}
+	}
+
+	private distToSegmentSquared(
+		px: number,
+		py: number,
+		x1: number,
+		y1: number,
+		x2: number,
+		y2: number,
+	): number {
+		const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
+		if (l2 === 0) return (px - x1) ** 2 + (py - y1) ** 2;
+		let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2;
+		t = Math.max(0, Math.min(1, t));
+		const projX = x1 + t * (x2 - x1);
+		const projY = y1 + t * (y2 - y1);
+		return (px - projX) ** 2 + (py - projY) ** 2;
+	}
 
 	private resize(): void {
 		const rect = this.container.getBoundingClientRect();
@@ -346,28 +413,38 @@ class InfiniteCanvasView extends ItemView {
 		};
 	}
 
-	// ---------------------------------------------------------------------------
-	// Input
-	// ---------------------------------------------------------------------------
+	private isEraserEvent(e: PointerEvent): boolean {
+		return e.button === 5 || (e.buttons & 32) === 32;
+	}
 
 	private onPointerDown = (e: PointerEvent): void => {
 		this.updateRect();
+		this.lastPointerPos = { x: e.clientX, y: e.clientY };
+		this.canvas.focus();
 
-		if (e.button === 1) {
+		if (this.isEraserEvent(e)) {
 			e.preventDefault();
-			this.isPanning = true;
-			this.panStartX = e.clientX;
-			this.panStartY = e.clientY;
-			this.panStartOffsetX = this.offsetX;
-			this.panStartOffsetY = this.offsetY;
-			this.canvas.addClass('panning');
+			this.isErasing = true;
+			this.canvas.addClass('erasing');
+			const pt = this.screenToWorld(e.clientX, e.clientY, e.pressure);
+			this.eraseAt(pt.x, pt.y);
+			this.scheduleRedraw();
 			this.safeSetPointerCapture(e.pointerId);
 			return;
 		}
 
 		if (e.button === 0) {
 			e.preventDefault();
-			this.canvas.focus();
+			// Si le mode Pan est actif via Espace, poser le stylet recale l'ancre sans désactiver le Pan
+			if (this.isTogglePanning) {
+				this.panAnchorX = e.clientX;
+				this.panAnchorY = e.clientY;
+				this.panStartOffsetX = this.offsetX;
+				this.panStartOffsetY = this.offsetY;
+				this.safeSetPointerCapture(e.pointerId);
+				return;
+			}
+
 			this.isDrawing = true;
 			this.current = [
 				this.screenToWorld(e.clientX, e.clientY, e.pressure),
@@ -377,9 +454,24 @@ class InfiniteCanvasView extends ItemView {
 	};
 
 	private onPointerMove = (e: PointerEvent): void => {
-		if (this.isPanning) {
-			this.offsetX = this.panStartOffsetX + (e.clientX - this.panStartX);
-			this.offsetY = this.panStartOffsetY + (e.clientY - this.panStartY);
+		this.lastPointerPos = { x: e.clientX, y: e.clientY };
+
+		if (this.isTogglePanning) {
+			this.offsetX = this.panStartOffsetX + (e.clientX - this.panAnchorX);
+			this.offsetY = this.panStartOffsetY + (e.clientY - this.panAnchorY);
+			this.scheduleRedraw();
+			return;
+		}
+
+		if (this.isErasing || (e.buttons & 32) === 32) {
+			if (!this.isErasing) {
+				this.isErasing = true;
+				this.isDrawing = false;
+				this.current = null;
+				this.canvas.addClass('erasing');
+			}
+			const pt = this.screenToWorld(e.clientX, e.clientY, e.pressure);
+			this.eraseAt(pt.x, pt.y);
 			this.scheduleRedraw();
 			return;
 		}
@@ -419,9 +511,10 @@ class InfiniteCanvasView extends ItemView {
 	};
 
 	private onPointerUp = (e: PointerEvent): void => {
-		if (this.isPanning) {
-			this.isPanning = false;
-			this.canvas.removeClass('panning');
+		if (this.isErasing) {
+			this.isErasing = false;
+			this.canvas.removeClass('erasing');
+			this.scheduleRedraw();
 		}
 		if (this.isDrawing) {
 			this.isDrawing = false;
@@ -434,19 +527,11 @@ class InfiniteCanvasView extends ItemView {
 	};
 
 	private safeSetPointerCapture(pointerId: number): void {
-		try {
-			this.canvas.setPointerCapture(pointerId);
-		} catch {
-			// Ignoré : peut échouer si le pointeur n'est plus actif
-		}
+		this.canvas.setPointerCapture(pointerId);
 	}
 
 	private safeReleasePointerCapture(pointerId: number): void {
-		try {
-			this.canvas.releasePointerCapture(pointerId);
-		} catch {
-			// Ignoré
-		}
+		this.canvas.releasePointerCapture(pointerId);
 	}
 
 	private commitStroke(points: Point[]): void {
@@ -465,10 +550,6 @@ class InfiniteCanvasView extends ItemView {
 		this.drawStrokeIntoCache(points);
 		this.strokes.push(points);
 	}
-
-	// ---------------------------------------------------------------------------
-	// Rendering
-	// ---------------------------------------------------------------------------
 
 	private redraw(): void {
 		this.rafId = null;
@@ -520,6 +601,23 @@ class InfiniteCanvasView extends ItemView {
 
 		if (this.current) {
 			this.renderStroke(ctx, this.current);
+		}
+
+		if (this.isErasing && this.lastPointerPos) {
+			const worldPt = this.screenToWorld(
+				this.lastPointerPos.x,
+				this.lastPointerPos.y,
+				0.5,
+			);
+			ctx.save();
+			ctx.beginPath();
+			ctx.arc(worldPt.x, worldPt.y, this.eraserRadius, 0, Math.PI * 2);
+			ctx.fillStyle = 'rgba(255, 80, 80, 0.2)';
+			ctx.fill();
+			ctx.strokeStyle = 'rgba(255, 80, 80, 0.8)';
+			ctx.lineWidth = 1.5 / Math.min(dpr, 1.5);
+			ctx.stroke();
+			ctx.restore();
 		}
 	}
 
