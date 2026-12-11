@@ -232,32 +232,36 @@ class InfiniteCanvasView extends ItemView {
 		}
 	}
 
+	/**
+	 * Courbe d'épaisseur inspirée de Xournal++ :
+	 * - Largeur de base sensible dès les faibles pressions (évite les traits invisibles au tapotement)
+	 * - Progression fluide jusqu'à l'épaisseur configurée
+	 */
 	private getLineWidth(pressure: number): number {
 		const clamped: number = Math.max(0.05, Math.min(1, pressure));
-		const softCurve: number = Math.pow(clamped, 0.92);
-		const minWidth = 0.75;
-		return minWidth + softCurve * this.plugin.settings.strokeWidth * 0.95;
-	}
-
-	private getAverageLineWidth(): number {
-		const steps = 20;
-		let sum = 0;
-		for (let i = 0; i <= steps; i++) {
-			const p: number = i / steps;
-			sum += this.getLineWidth(p);
-		}
-		return sum / (steps + 1);
+		const curve: number = Math.pow(clamped, 0.65);
+		const baseWidth: number = Math.max(1.2, this.plugin.settings.strokeWidth * 0.32);
+		const variableRange: number = this.plugin.settings.strokeWidth * 0.85;
+		return baseWidth + curve * variableRange;
 	}
 
 	private smoothPressure(rawPressure: number, isStart = false): number {
-		const target: number = rawPressure > 0 ? rawPressure : 0.5;
+		// Un tapotement initial produit souvent une pression très basse (< 0.15) ;
+		// on applique un plancher initial comme Xournal++ pour un début de trait net.
+		const effectiveRaw: number =
+			rawPressure > 0
+				? isStart
+					? Math.max(rawPressure, 0.45)
+					: rawPressure
+				: 0.55;
+
 		if (isStart) {
-			this.smoothedPressure = target;
-			return target;
+			this.smoothedPressure = effectiveRaw;
+			return effectiveRaw;
 		}
-		const alpha = 0.35;
+		const alpha = 0.4;
 		this.smoothedPressure =
-			this.smoothedPressure + alpha * (target - this.smoothedPressure);
+			this.smoothedPressure + alpha * (effectiveRaw - this.smoothedPressure);
 		return this.smoothedPressure;
 	}
 
@@ -292,10 +296,8 @@ class InfiniteCanvasView extends ItemView {
 
 		this.canvas = this.container.createEl('canvas');
 		this.canvas.addClass('infinite-canvas');
-		// Curseur CSS natif personnalisé : petit point blanc avec contour sombre.
-		// Le point suit le pointeur matériel, sans être dessiné dans le canvas.
 		const cursorSvg =
-			'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.5" fill="white" stroke="#202020" stroke-width="1.5"/></svg>'; 
+			'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.5" fill="white" stroke="#202020" stroke-width="1.5"/></svg>';
 		this.canvas.style.cursor = `url("data:image/svg+xml,${encodeURIComponent(cursorSvg)}") 6 6, crosshair`;
 		this.ctx = get2dContext(this.canvas);
 
@@ -343,7 +345,7 @@ class InfiniteCanvasView extends ItemView {
 			}
 			if (this.activePointerId === null) {
 				this.hoverPos = null;
-						this.isEraserPointerActive = false;
+				this.isEraserPointerActive = false;
 				this.syncEraserVisualState();
 				this.scheduleRedraw();
 			}
@@ -359,8 +361,6 @@ class InfiniteCanvasView extends ItemView {
 			e.preventDefault();
 		});
 
-		// Raccourci pour effacer tout le canvas. La gomme locale est exclusivement
-		// commandée par le bouton du stylet (aucun raccourci clavier).
 		this.registerDomEvent(window, 'keydown', (e: KeyboardEvent) => {
 			if (this.app.workspace.activeLeaf?.view !== this) return;
 			const target = e.target;
@@ -369,7 +369,8 @@ class InfiniteCanvasView extends ItemView {
 				target instanceof HTMLTextAreaElement ||
 				target instanceof HTMLSelectElement ||
 				(target instanceof HTMLElement && target.isContentEditable)
-			) return;
+			)
+				return;
 			if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') {
 				e.preventDefault();
 				this.clearAll();
@@ -505,7 +506,19 @@ class InfiniteCanvasView extends ItemView {
 		this.renderStroke(ctx, points);
 	}
 
-	private spacePoints(points: readonly Point[], minSpacing = 2.0): Point[] {
+	private getStrokePathLength(points: readonly Point[]): number {
+		let total = 0;
+		for (let i = 1; i < points.length; i++) {
+			const prev = points[i - 1];
+			const curr = points[i];
+			if (prev && curr) {
+				total += Math.hypot(curr.x - prev.x, curr.y - prev.y);
+			}
+		}
+		return total;
+	}
+
+	private spacePoints(points: readonly Point[], minSpacing = 1.5): Point[] {
 		if (points.length === 0) return [];
 		const first: Point | undefined = points[0];
 		if (!first) return [];
@@ -525,7 +538,7 @@ class InfiniteCanvasView extends ItemView {
 		if (
 			lastRaw &&
 			lastSpaced &&
-			Math.hypot(lastRaw.x - lastSpaced.x, lastRaw.y - lastSpaced.y) > 0.25
+			Math.hypot(lastRaw.x - lastSpaced.x, lastRaw.y - lastSpaced.y) > 0.2
 		) {
 			spaced.push({
 				x: lastRaw.x,
@@ -538,14 +551,14 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private buildXournalSamples(points: readonly Point[]): Point[] {
-		const spaced: Point[] = this.spacePoints(points, 2.0);
+		const spaced: Point[] = this.spacePoints(points, 1.5);
 		const len: number = spaced.length;
 		if (len === 0) return [];
 
 		const first: Point | undefined = spaced[0];
 		if (!first) return [];
 		if (len === 1) {
-			return [{ x: first.x, y: first.y, pressure: first.pressure * 0.85 }];
+			return [{ x: first.x, y: first.y, pressure: Math.max(first.pressure, 0.55) }];
 		}
 
 		const last: Point | undefined = spaced[len - 1];
@@ -553,9 +566,8 @@ class InfiniteCanvasView extends ItemView {
 			return [{ x: first.x, y: first.y, pressure: first.pressure }];
 		}
 
-		const rawSamples: Point[] = [];
 		if (len === 2) {
-			rawSamples.push(
+			return [
 				{ x: first.x, y: first.y, pressure: first.pressure },
 				{
 					x: (first.x + last.x) / 2,
@@ -563,172 +575,109 @@ class InfiniteCanvasView extends ItemView {
 					pressure: (first.pressure + last.pressure) / 2,
 				},
 				{ x: last.x, y: last.y, pressure: last.pressure },
-			);
-		} else {
-			rawSamples.push({ x: first.x, y: first.y, pressure: first.pressure });
-			for (let i = 1; i < len - 1; i++) {
-				const prev: Point | undefined = spaced[i - 1];
-				const curr: Point | undefined = spaced[i];
-				const next: Point | undefined = spaced[i + 1];
-				if (!prev || !curr || !next) continue;
-
-				const mid1x: number = (prev.x + curr.x) / 2;
-				const mid1y: number = (prev.y + curr.y) / 2;
-				const mid2x: number = (curr.x + next.x) / 2;
-				const mid2y: number = (curr.y + next.y) / 2;
-
-				const pStart: number = (prev.pressure + curr.pressure) / 2;
-				const pEnd: number = (curr.pressure + next.pressure) / 2;
-
-				const steps = 3;
-				for (let s = 0; s < steps; s++) {
-					const t: number = s / steps;
-					const inv: number = 1 - t;
-					const x: number =
-						inv * inv * mid1x + 2 * inv * t * curr.x + t * t * mid2x;
-					const y: number =
-						inv * inv * mid1y + 2 * inv * t * curr.y + t * t * mid2y;
-					const pressure: number = inv * pStart + t * pEnd;
-					rawSamples.push({ x, y, pressure });
-				}
-			}
-			rawSamples.push({ x: last.x, y: last.y, pressure: last.pressure });
+			];
 		}
 
-		const total: number = rawSamples.length;
-		const taperCount: number = Math.min(3, Math.floor(total / 4));
-		return rawSamples.map((pt: Point, idx: number): Point => {
-			let factor = 1;
-			if (taperCount > 0 && idx < taperCount) {
-				const ratio: number = (idx + 1) / (taperCount + 1);
-				factor = Math.min(factor, 0.7 + 0.3 * ratio);
+		const samples: Point[] = [{ x: first.x, y: first.y, pressure: first.pressure }];
+		for (let i = 1; i < len - 1; i++) {
+			const prev: Point | undefined = spaced[i - 1];
+			const curr: Point | undefined = spaced[i];
+			const next: Point | undefined = spaced[i + 1];
+			if (!prev || !curr || !next) continue;
+
+			const mid1x: number = (prev.x + curr.x) / 2;
+			const mid1y: number = (prev.y + curr.y) / 2;
+			const mid2x: number = (curr.x + next.x) / 2;
+			const mid2y: number = (curr.y + next.y) / 2;
+
+			const pStart: number = (prev.pressure + curr.pressure) / 2;
+			const pEnd: number = (curr.pressure + next.pressure) / 2;
+
+			const steps = 4;
+			for (let s = 0; s < steps; s++) {
+				const t: number = s / steps;
+				const inv: number = 1 - t;
+				const x: number =
+					inv * inv * mid1x + 2 * inv * t * curr.x + t * t * mid2x;
+				const y: number =
+					inv * inv * mid1y + 2 * inv * t * curr.y + t * t * mid2y;
+				const pressure: number = inv * pStart + t * pEnd;
+				samples.push({ x, y, pressure });
 			}
-			if (taperCount > 0 && idx >= total - taperCount) {
-				const distFromEnd: number = total - idx;
-				const ratio: number = distFromEnd / (taperCount + 1);
-				factor = Math.min(factor, 0.7 + 0.3 * ratio);
-			}
-			return {
-				x: pt.x,
-				y: pt.y,
-				pressure: pt.pressure * factor,
-			};
-		});
+		}
+		samples.push({ x: last.x, y: last.y, pressure: last.pressure });
+		return samples;
 	}
 
+	/**
+	 * Rendu style Xournal++ :
+	 * - Un tapotement ou micro-mouvement (< 2.5px) dessine un disque plein franc
+	 * - Un trait continu est rendu par une suite de segments individuels arrondis
+	 *   à épaisseur variable selon la pression de chaque point.
+	 */
 	private renderStroke(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
 		if (points.length === 0) return;
 
 		ctx.save();
 		ctx.fillStyle = this.strokeColor;
 		ctx.strokeStyle = this.strokeColor;
+		ctx.lineCap = 'round';
+		ctx.lineJoin = 'round';
 
-		if (points.length === 1) {
-			const p: Point | undefined = points[0];
-			if (p) {
-				ctx.beginPath();
-				ctx.arc(p.x, p.y, this.getLineWidth(p.pressure) / 2, 0, Math.PI * 2);
-				ctx.fill();
+		const totalLen: number = this.getStrokePathLength(points);
+
+		// Cas tapotement / point isolé (un simple clic/tap avec le stylet)
+		if (points.length === 1 || totalLen < 2.5) {
+			let maxPressure = 0;
+			let sumX = 0;
+			let sumY = 0;
+			for (const p of points) {
+				sumX += p.x;
+				sumY += p.y;
+				if (p.pressure > maxPressure) maxPressure = p.pressure;
 			}
+			const cx: number = sumX / points.length;
+			const cy: number = sumY / points.length;
+			const dotPressure: number = Math.max(maxPressure, 0.6);
+			const radius: number = Math.max(1.4, this.getLineWidth(dotPressure) / 2);
+
+			ctx.beginPath();
+			ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+			ctx.fill();
 			ctx.restore();
 			return;
 		}
 
 		const samples: Point[] = this.buildXournalSamples(points);
-		const leftPts: Vec2[] = [];
-		const rightPts: Vec2[] = [];
-
-		for (let i = 0; i < samples.length; i++) {
-			const curr: Point | undefined = samples[i];
-			const prev: Point | undefined = samples[Math.max(0, i - 1)];
-			const next: Point | undefined = samples[Math.min(samples.length - 1, i + 1)];
-			if (!curr || !prev || !next) continue;
-
-			let dx: number = next.x - prev.x;
-			let dy: number = next.y - prev.y;
-			const len: number = Math.hypot(dx, dy);
-			if (len < 1e-4) continue;
-
-			dx /= len;
-			dy /= len;
-
-			const nx: number = -dy;
-			const ny: number = dx;
-			const radius: number = Math.max(0.35, this.getLineWidth(curr.pressure) / 2);
-
-			leftPts.push({ x: curr.x + nx * radius, y: curr.y + ny * radius });
-			rightPts.push({ x: curr.x - nx * radius, y: curr.y - ny * radius });
-		}
-
-		const firstSample: Point | undefined = samples[0];
-		const lastSample: Point | undefined = samples[samples.length - 1];
-		const leftFirst: Vec2 | undefined = leftPts[0];
-		const rightFirst: Vec2 | undefined = rightPts[0];
-		const leftLast: Vec2 | undefined = leftPts[leftPts.length - 1];
-		const rightLast: Vec2 | undefined = rightPts[rightPts.length - 1];
-
-		if (
-			leftPts.length < 2 ||
-			!firstSample ||
-			!lastSample ||
-			!leftFirst ||
-			!rightFirst ||
-			!leftLast ||
-			!rightLast
-		) {
-			if (firstSample) {
-				ctx.beginPath();
-				ctx.arc(
-					firstSample.x,
-					firstSample.y,
-					this.getLineWidth(firstSample.pressure) / 2,
-					0,
-					Math.PI * 2,
-				);
-				ctx.fill();
-			}
+		if (samples.length === 0) {
 			ctx.restore();
 			return;
 		}
 
-		const startR: number = Math.max(0.35, this.getLineWidth(firstSample.pressure) / 2);
-		const endR: number = Math.max(0.35, this.getLineWidth(lastSample.pressure) / 2);
-
-		ctx.beginPath();
-		ctx.moveTo(leftFirst.x, leftFirst.y);
-
-		for (let i = 1; i < leftPts.length; i++) {
-			const lp: Vec2 | undefined = leftPts[i];
-			if (lp) ctx.lineTo(lp.x, lp.y);
+		if (samples.length === 1) {
+			const p = samples[0]!;
+			ctx.beginPath();
+			ctx.arc(p.x, p.y, Math.max(1.4, this.getLineWidth(p.pressure) / 2), 0, Math.PI * 2);
+			ctx.fill();
+			ctx.restore();
+			return;
 		}
 
-		const endAngle: number = Math.atan2(
-			rightLast.y - lastSample.y,
-			rightLast.x - lastSample.x,
-		);
-		const startEndAngle: number = Math.atan2(
-			leftLast.y - lastSample.y,
-			leftLast.x - lastSample.x,
-		);
-		ctx.arc(lastSample.x, lastSample.y, endR, startEndAngle, endAngle, false);
+		// Chaque segment entre échantillons successifs est dessiné avec sa propre largeur
+		// et des extrémités arrondies (exactement comme Cairo dans Xournal++)
+		for (let i = 1; i < samples.length; i++) {
+			const p0 = samples[i - 1];
+			const p1 = samples[i];
+			if (!p0 || !p1) continue;
 
-		for (let i = rightPts.length - 1; i >= 0; i--) {
-			const rp: Vec2 | undefined = rightPts[i];
-			if (rp) ctx.lineTo(rp.x, rp.y);
+			const avgPressure: number = (p0.pressure + p1.pressure) / 2;
+			ctx.lineWidth = this.getLineWidth(avgPressure);
+			ctx.beginPath();
+			ctx.moveTo(p0.x, p0.y);
+			ctx.lineTo(p1.x, p1.y);
+			ctx.stroke();
 		}
 
-		const capStart: number = Math.atan2(
-			rightFirst.y - firstSample.y,
-			rightFirst.x - firstSample.x,
-		);
-		const capEnd: number = Math.atan2(
-			leftFirst.y - firstSample.y,
-			leftFirst.x - firstSample.x,
-		);
-		ctx.arc(firstSample.x, firstSample.y, startR, capStart, capEnd, false);
-
-		ctx.closePath();
-		ctx.fill();
 		ctx.restore();
 	}
 
@@ -919,8 +868,6 @@ class InfiniteCanvasView extends ItemView {
 			this.current = null;
 			this.isEraserPointerActive = this.isEraserPointerEvent(e);
 			this.syncEraserVisualState();
-			// Un bouton latéral peut être pressé pendant le survol : ne rien effacer
-			// avant que la pointe (ou l'extrémité gomme) touche réellement la tablette.
 			if (e.pressure > 0) {
 				const pt: Point = this.screenToWorld(e.clientX, e.clientY, e.pressure, true);
 				this.eraseAt(pt.x, pt.y);
@@ -987,8 +934,6 @@ class InfiniteCanvasView extends ItemView {
 		if (this.isEraserEngaged()) {
 			this.isDrawing = false;
 			this.current = null;
-			// Le bouton du stylet affiche la gomme en survol, mais seul le contact
-			// de la pointe avec la tablette (pression > 0) déclenche l'effacement.
 			const isTouching: boolean = e.pressure > 0;
 			if (isTouching) {
 				const pt: Point = this.screenToWorld(e.clientX, e.clientY, e.pressure);
@@ -1026,8 +971,8 @@ class InfiniteCanvasView extends ItemView {
 			this.scheduleRedraw();
 		}
 
-		const eraserStillHeld = this.isEraserPointerEvent(e) &&
-			(e.buttons & (1 | 2 | 32)) !== 0;
+		const eraserStillHeld =
+			this.isEraserPointerEvent(e) && (e.buttons & (1 | 2 | 32)) !== 0;
 		if (this.isEraserPointerActive !== eraserStillHeld) {
 			this.isEraserPointerActive = eraserStillHeld;
 			this.syncEraserVisualState();
@@ -1197,8 +1142,6 @@ class InfiniteCanvasView extends ItemView {
 			this.renderStroke(ctx, this.current);
 		}
 
-		// Aucun curseur dessiné pour le pinceau : le navigateur affiche son
-		// curseur CSS natif. Seul l'aperçu circulaire rouge de la gomme est rendu.
 		if (this.hoverPos && !this.isPanning && this.isEraserEngaged()) {
 			ctx.save();
 			ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
