@@ -12,6 +12,14 @@ const VIEW_TYPE = 'infinite-canvas-view';
 type Point = { x: number; y: number; pressure: number };
 type Vec2 = { x: number; y: number };
 
+type StrokeEntry = {
+	points: Point[];
+	minX: number;
+	minY: number;
+	maxX: number;
+	maxY: number;
+};
+
 interface InfiniteCanvasSettings {
 	strokeWidth: number;
 }
@@ -146,8 +154,9 @@ class InfiniteCanvasView extends ItemView {
 	private cacheMinY = 0;
 	private cacheW = 0;
 	private cacheH = 0;
+	private cacheDirty = false;
 
-	private strokes: Point[][] = [];
+	private strokes: StrokeEntry[] = [];
 	private current: Point[] | null = null;
 
 	// Dernière position connue du pointeur, en coordonnées locales CSS.
@@ -167,7 +176,7 @@ class InfiniteCanvasView extends ItemView {
 
 	private isDrawing = false;
 	private isEraserPointerActive = false;
-	private eraserRadius = 14;
+	private eraserRadius = 7;
 	private rafId: number | null = null;
 	private dpr = 1;
 
@@ -246,8 +255,6 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private smoothPressure(rawPressure: number, isStart = false): number {
-		// Un tapotement initial produit souvent une pression très basse (< 0.15) ;
-		// on applique un plancher initial comme Xournal++ pour un début de trait net.
 		const effectiveRaw: number =
 			rawPressure > 0
 				? isStart
@@ -416,6 +423,7 @@ class InfiniteCanvasView extends ItemView {
 		this.cacheH = size;
 		this.cache = this.makeCache(size, size);
 		this.cacheCtx = get2dContext(this.cache);
+		this.cacheDirty = false;
 	}
 
 	private ensureCacheCovers(
@@ -471,13 +479,11 @@ class InfiniteCanvasView extends ItemView {
 		let maxX = -Infinity;
 		let maxY = -Infinity;
 
-		for (const s of this.strokes) {
-			for (const p of s) {
-				if (p.x < minX) minX = p.x;
-				if (p.y < minY) minY = p.y;
-				if (p.x > maxX) maxX = p.x;
-				if (p.y > maxY) maxY = p.y;
-			}
+		for (const entry of this.strokes) {
+			if (entry.minX < minX) minX = entry.minX;
+			if (entry.minY < minY) minY = entry.minY;
+			if (entry.maxX > maxX) maxX = entry.maxX;
+			if (entry.maxY > maxY) maxY = entry.maxY;
 		}
 
 		const margin: number = Math.max(12, this.plugin.settings.strokeWidth + 8);
@@ -488,8 +494,8 @@ class InfiniteCanvasView extends ItemView {
 			maxY + margin,
 		);
 
-		for (const s of this.strokes) {
-			this.drawStrokeIntoCache(s);
+		for (const entry of this.strokes) {
+			this.drawStrokeIntoCache(entry.points);
 		}
 	}
 
@@ -609,12 +615,6 @@ class InfiniteCanvasView extends ItemView {
 		return samples;
 	}
 
-	/**
-	 * Rendu style Xournal++ :
-	 * - Un tapotement ou micro-mouvement (< 2.5px) dessine un disque plein franc
-	 * - Un trait continu est rendu par une suite de segments individuels arrondis
-	 *   à épaisseur variable selon la pression de chaque point.
-	 */
 	private renderStroke(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
 		if (points.length === 0) return;
 
@@ -626,7 +626,6 @@ class InfiniteCanvasView extends ItemView {
 
 		const totalLen: number = this.getStrokePathLength(points);
 
-		// Cas tapotement / point isolé (un simple clic/tap avec le stylet)
 		if (points.length === 1 || totalLen < 2.5) {
 			let maxPressure = 0;
 			let sumX = 0;
@@ -663,8 +662,6 @@ class InfiniteCanvasView extends ItemView {
 			return;
 		}
 
-		// Chaque segment entre échantillons successifs est dessiné avec sa propre largeur
-		// et des extrémités arrondies (exactement comme Cairo dans Xournal++)
 		for (let i = 1; i < samples.length; i++) {
 			const p0 = samples[i - 1];
 			const p1 = samples[i];
@@ -691,10 +688,22 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private eraseAt(worldX: number, worldY: number): void {
+		const margin: number = this.eraserRadius + this.plugin.settings.strokeWidth;
 		const r2: number = this.eraserRadius * this.eraserRadius;
 		const initialLen: number = this.strokes.length;
 
-		this.strokes = this.strokes.filter((stroke: Point[]) => {
+		this.strokes = this.strokes.filter((entry: StrokeEntry) => {
+			// Filtrage rapide par boîte englobante
+			if (
+				worldX < entry.minX - margin ||
+				worldX > entry.maxX + margin ||
+				worldY < entry.minY - margin ||
+				worldY > entry.maxY + margin
+			) {
+				return true;
+			}
+
+			const stroke = entry.points;
 			for (let i = 0; i < stroke.length; i++) {
 				const p: Point | undefined = stroke[i];
 				if (!p) continue;
@@ -722,7 +731,8 @@ class InfiniteCanvasView extends ItemView {
 		});
 
 		if (this.strokes.length !== initialLen) {
-			this.rebuildCacheFromStrokes();
+			// Différé au prochain redraw pour éviter de reconstruire le cache à chaque pointermove
+			this.cacheDirty = true;
 		}
 	}
 
@@ -1039,7 +1049,7 @@ class InfiniteCanvasView extends ItemView {
 		const r: number = Math.max(12, this.plugin.settings.strokeWidth + 8);
 		this.ensureCacheCovers(minX - r, minY - r, maxX + r, maxY + r);
 		this.drawStrokeIntoCache(points);
-		this.strokes.push(points);
+		this.strokes.push({ points, minX, minY, maxX, maxY });
 	}
 
 	private drawGrid(
@@ -1090,6 +1100,11 @@ class InfiniteCanvasView extends ItemView {
 
 	private redraw(): void {
 		this.rafId = null;
+
+		if (this.cacheDirty) {
+			this.rebuildCacheFromStrokes();
+		}
+
 		const ctx: CanvasRenderingContext2D = this.ctx;
 		const dpr: number = this.dpr;
 
