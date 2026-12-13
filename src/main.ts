@@ -294,6 +294,9 @@ class InfiniteCanvasView extends ItemView {
 		this.activePointerType = null;
 		this.canvas.removeClass('panning');
 		this.canvas.removeClass('erasing');
+		if (this.cacheDirty) {
+			this.rebuildCacheFromStrokes();
+		}
 	}
 
 	async onOpen(): Promise<void> {
@@ -354,6 +357,9 @@ class InfiniteCanvasView extends ItemView {
 				this.hoverPos = null;
 				this.isEraserPointerActive = false;
 				this.syncEraserVisualState();
+				if (this.cacheDirty) {
+					this.rebuildCacheFromStrokes();
+				}
 				this.scheduleRedraw();
 			}
 		});
@@ -693,7 +699,6 @@ class InfiniteCanvasView extends ItemView {
 		const initialLen: number = this.strokes.length;
 
 		this.strokes = this.strokes.filter((entry: StrokeEntry) => {
-			// Filtrage rapide par boîte englobante
 			if (
 				worldX < entry.minX - margin ||
 				worldX > entry.maxX + margin ||
@@ -731,7 +736,6 @@ class InfiniteCanvasView extends ItemView {
 		});
 
 		if (this.strokes.length !== initialLen) {
-			// Différé au prochain redraw pour éviter de reconstruire le cache à chaque pointermove
 			this.cacheDirty = true;
 		}
 	}
@@ -948,9 +952,15 @@ class InfiniteCanvasView extends ItemView {
 			if (isTouching) {
 				const pt: Point = this.screenToWorld(e.clientX, e.clientY, e.pressure);
 				this.eraseAt(pt.x, pt.y);
+			} else if (this.cacheDirty) {
+				this.rebuildCacheFromStrokes();
 			}
 			this.scheduleRedraw();
 			return;
+		}
+
+		if (this.cacheDirty) {
+			this.rebuildCacheFromStrokes();
 		}
 
 		if (!this.isDrawing || !this.current) {
@@ -996,6 +1006,10 @@ class InfiniteCanvasView extends ItemView {
 			}
 			this.current = null;
 			this.scheduleRedraw();
+		}
+
+		if (this.cacheDirty) {
+			this.rebuildCacheFromStrokes();
 		}
 
 		this.activePointerId = null;
@@ -1101,10 +1115,6 @@ class InfiniteCanvasView extends ItemView {
 	private redraw(): void {
 		this.rafId = null;
 
-		if (this.cacheDirty) {
-			this.rebuildCacheFromStrokes();
-		}
-
 		const ctx: CanvasRenderingContext2D = this.ctx;
 		const dpr: number = this.dpr;
 
@@ -1129,28 +1139,44 @@ class InfiniteCanvasView extends ItemView {
 
 		this.drawGrid(ctx, viewX0, viewY0, viewX1, viewY1);
 
-		const srcX0: number = Math.max(this.cacheMinX, viewX0);
-		const srcY0: number = Math.max(this.cacheMinY, viewY0);
-		const srcX1: number = Math.min(this.cacheMinX + this.cacheW, viewX1);
-		const srcY1: number = Math.min(this.cacheMinY + this.cacheH, viewY1);
+		if (this.cacheDirty) {
+			// Pendant l'effacement actif, on rend directement les traits visibles sans
+			// réallouer de canvas ni recalculer le cache à chaque mouvement.
+			for (const entry of this.strokes) {
+				if (
+					entry.maxX < viewX0 ||
+					entry.minX > viewX1 ||
+					entry.maxY < viewY0 ||
+					entry.minY > viewY1
+				) {
+					continue;
+				}
+				this.renderStroke(ctx, entry.points);
+			}
+		} else {
+			const srcX0: number = Math.max(this.cacheMinX, viewX0);
+			const srcY0: number = Math.max(this.cacheMinY, viewY0);
+			const srcX1: number = Math.min(this.cacheMinX + this.cacheW, viewX1);
+			const srcY1: number = Math.min(this.cacheMinY + this.cacheH, viewY1);
 
-		if (srcX1 > srcX0 && srcY1 > srcY0) {
-			const cpx: number = (srcX0 - this.cacheMinX) * dpr;
-			const cpy: number = (srcY0 - this.cacheMinY) * dpr;
-			const cpw: number = (srcX1 - srcX0) * dpr;
-			const cph: number = (srcY1 - srcY0) * dpr;
+			if (srcX1 > srcX0 && srcY1 > srcY0) {
+				const cpx: number = (srcX0 - this.cacheMinX) * dpr;
+				const cpy: number = (srcY0 - this.cacheMinY) * dpr;
+				const cpw: number = (srcX1 - srcX0) * dpr;
+				const cph: number = (srcY1 - srcY0) * dpr;
 
-			ctx.drawImage(
-				this.cache,
-				cpx,
-				cpy,
-				cpw,
-				cph,
-				srcX0,
-				srcY0,
-				srcX1 - srcX0,
-				srcY1 - srcY0,
-			);
+				ctx.drawImage(
+					this.cache,
+					cpx,
+					cpy,
+					cpw,
+					cph,
+					srcX0,
+					srcY0,
+					srcX1 - srcX0,
+					srcY1 - srcY0,
+				);
+			}
 		}
 
 		if (this.current) {
