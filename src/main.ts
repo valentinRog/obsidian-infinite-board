@@ -147,6 +147,8 @@ class InfiniteCanvasView extends ItemView {
 	private canvas!: HTMLCanvasElement;
 	private ctx!: CanvasRenderingContext2D;
 	private container!: HTMLElement;
+	private zoomSlider!: HTMLInputElement;
+	private zoomLabel!: HTMLElement;
 
 	private cache!: HTMLCanvasElement;
 	private cacheCtx!: CanvasRenderingContext2D;
@@ -165,8 +167,13 @@ class InfiniteCanvasView extends ItemView {
 
 	private offsetX = 0;
 	private offsetY = 0;
+	// 1.0 = zoom minimal (valeur de base actuelle, écriture autorisée).
+	// < 1.0 = dézoomé (déplacement uniquement).
+	private zoom = 1.0;
+	private readonly minZoom = 0.25;
+	private readonly maxZoom = 1.0;
 
-	// Pan au clic molette maintenu
+	// Pan au clic molette maintenu (ou clic-glisser quand dézoomé)
 	private isPanning = false;
 	private panPrevX = 0;
 	private panPrevY = 0;
@@ -210,6 +217,94 @@ class InfiniteCanvasView extends ItemView {
 		this.scheduleRedraw();
 	}
 
+	private isAtBaseZoom(): boolean {
+		return Math.abs(this.zoom - this.maxZoom) < 1e-4;
+	}
+
+	private setZoom(newZoom: number, anchorLocal?: Vec2): void {
+		const clamped: number = Math.max(
+			this.minZoom,
+			Math.min(this.maxZoom, newZoom),
+		);
+		if (Math.abs(clamped - this.zoom) < 1e-5) return;
+
+		if (anchorLocal) {
+			const worldBeforeX: number = anchorLocal.x / this.zoom - this.offsetX;
+			const worldBeforeY: number = anchorLocal.y / this.zoom - this.offsetY;
+			this.zoom = clamped;
+			this.offsetX = anchorLocal.x / this.zoom - worldBeforeX;
+			this.offsetY = anchorLocal.y / this.zoom - worldBeforeY;
+		} else {
+			this.zoom = clamped;
+		}
+
+		if (!this.isAtBaseZoom()) {
+			this.isDrawing = false;
+			this.current = null;
+			this.isEraserPointerActive = false;
+			this.syncEraserVisualState();
+		}
+
+		this.syncCursorAndZoomUi();
+		this.scheduleRedraw();
+	}
+
+	private syncCursorAndZoomUi(): void {
+		if (this.zoomSlider) {
+			this.zoomSlider.value = String(this.zoom);
+		}
+		if (this.zoomLabel) {
+			this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
+		}
+		if (!this.canvas) return;
+
+		if (!this.isAtBaseZoom()) {
+			this.canvas.style.cursor = 'grab';
+		} else {
+			const cursorSvg =
+				'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.5" fill="white" stroke="#202020" stroke-width="1.5"/></svg>';
+			this.canvas.style.cursor = `url("data:image/svg+xml,${encodeURIComponent(cursorSvg)}") 6 6, crosshair`;
+		}
+	}
+
+	private createZoomControls(): void {
+		const bar: HTMLDivElement = this.container.createDiv({
+			cls: 'infinite-canvas-zoom-bar',
+		});
+		bar.style.position = 'absolute';
+		bar.style.top = '10px';
+		bar.style.right = '12px';
+		bar.style.zIndex = '10';
+		bar.style.display = 'flex';
+		bar.style.alignItems = 'center';
+		bar.style.gap = '8px';
+		bar.style.padding = '6px 10px';
+		bar.style.borderRadius = '8px';
+		bar.style.background = 'var(--background-secondary)';
+		bar.style.border = '1px solid var(--background-modifier-border)';
+		bar.style.fontSize = '12px';
+
+		this.zoomSlider = bar.createEl('input', { type: 'range' });
+		this.zoomSlider.min = String(this.minZoom);
+		this.zoomSlider.max = String(this.maxZoom);
+		this.zoomSlider.step = '0.05';
+		this.zoomSlider.value = String(this.zoom);
+		this.zoomSlider.style.width = '110px';
+		this.zoomSlider.style.cursor = 'pointer';
+
+		this.zoomLabel = bar.createEl('span', { text: '100%' });
+		this.zoomLabel.style.minWidth = '38px';
+		this.zoomLabel.style.textAlign = 'right';
+		this.zoomLabel.style.fontVariantNumeric = 'tabular-nums';
+
+		this.registerDomEvent(this.zoomSlider, 'input', () => {
+			this.setZoom(Number(this.zoomSlider.value));
+		});
+		this.registerDomEvent(this.zoomSlider, 'pointerdown', (e: PointerEvent) => {
+			e.stopPropagation();
+		});
+	}
+
 	private isDarkTheme(style: CSSStyleDeclaration): boolean {
 		if (document.body.hasClass('theme-dark')) return true;
 		if (document.body.hasClass('theme-light')) return false;
@@ -241,11 +336,6 @@ class InfiniteCanvasView extends ItemView {
 		}
 	}
 
-	/**
-	 * Courbe d'épaisseur inspirée de Xournal++ :
-	 * - Largeur de base sensible dès les faibles pressions (évite les traits invisibles au tapotement)
-	 * - Progression fluide jusqu'à l'épaisseur configurée
-	 */
 	private getLineWidth(pressure: number): number {
 		const clamped: number = Math.max(0.05, Math.min(1, pressure));
 		const curve: number = Math.pow(clamped, 0.65);
@@ -273,7 +363,7 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private isEraserEngaged(): boolean {
-		return this.isEraserPointerActive;
+		return this.isAtBaseZoom() && this.isEraserPointerActive;
 	}
 
 	private syncEraserVisualState(): void {
@@ -303,13 +393,14 @@ class InfiniteCanvasView extends ItemView {
 		this.container = this.contentEl;
 		this.container.empty();
 		this.container.addClass('infinite-canvas-container');
+		this.container.style.position = 'relative';
+
+		this.createZoomControls();
 
 		this.canvas = this.container.createEl('canvas');
 		this.canvas.addClass('infinite-canvas');
-		const cursorSvg =
-			'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.5" fill="white" stroke="#202020" stroke-width="1.5"/></svg>';
-		this.canvas.style.cursor = `url("data:image/svg+xml,${encodeURIComponent(cursorSvg)}") 6 6, crosshair`;
 		this.ctx = get2dContext(this.canvas);
+		this.syncCursorAndZoomUi();
 
 		this.syncThemeColors();
 
@@ -363,6 +454,14 @@ class InfiniteCanvasView extends ItemView {
 				this.scheduleRedraw();
 			}
 		});
+
+		this.registerDomEvent(this.canvas, 'wheel', (e: WheelEvent) => {
+			e.preventDefault();
+			this.updateRect();
+			const local: Vec2 = this.screenToLocal(e.clientX, e.clientY);
+			const factor: number = e.deltaY < 0 ? 1.08 : 1 / 1.08;
+			this.setZoom(this.zoom * factor, local);
+		}, { passive: false });
 
 		this.registerDomEvent(this.canvas, 'mousedown', (e: MouseEvent) => {
 			if (e.button === 1) e.preventDefault();
@@ -694,6 +793,8 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private eraseAt(worldX: number, worldY: number): void {
+		if (!this.isAtBaseZoom()) return;
+
 		const margin: number = this.eraserRadius + this.plugin.settings.strokeWidth;
 		const r2: number = this.eraserRadius * this.eraserRadius;
 		const initialLen: number = this.strokes.length;
@@ -804,8 +905,8 @@ class InfiniteCanvasView extends ItemView {
 	): Point {
 		const local: Vec2 = this.screenToLocal(clientX, clientY);
 		return {
-			x: local.x - this.offsetX,
-			y: local.y - this.offsetY,
+			x: local.x / this.zoom - this.offsetX,
+			y: local.y / this.zoom - this.offsetY,
 			pressure: this.smoothPressure(pressure, isStart),
 		};
 	}
@@ -853,7 +954,8 @@ class InfiniteCanvasView extends ItemView {
 		this.hoverPos = this.screenToLocal(e.clientX, e.clientY);
 		this.canvas.focus({ preventScroll: true });
 
-		if (e.button === 1) {
+		// Déplacement : clic molette OU n'importe quel clic/trait quand dézoomé (< 100%)
+		if (e.button === 1 || (!this.isAtBaseZoom() && e.button === 0)) {
 			e.preventDefault();
 			if (this.isDrawing && this.current && this.current.length > 0) {
 				this.commitStroke(this.current);
@@ -870,6 +972,11 @@ class InfiniteCanvasView extends ItemView {
 			this.syncEraserVisualState();
 			this.safeSetPointerCapture(e.pointerId);
 			this.scheduleRedraw();
+			return;
+		}
+
+		// Écriture / gomme uniquement au zoom minimal (100%)
+		if (!this.isAtBaseZoom()) {
 			return;
 		}
 
@@ -913,7 +1020,11 @@ class InfiniteCanvasView extends ItemView {
 		this.hoverPos = this.screenToLocal(e.clientX, e.clientY);
 
 		if (this.isPanning) {
-			if ((e.buttons & 4) === 0 && e.pointerType === 'mouse') {
+			if (
+				(e.buttons & 4) === 0 &&
+				this.isAtBaseZoom() &&
+				e.pointerType === 'mouse'
+			) {
 				this.isPanning = false;
 				this.canvas.removeClass('panning');
 				this.activePointerId = null;
@@ -928,16 +1039,24 @@ class InfiniteCanvasView extends ItemView {
 			) {
 				return;
 			}
-			const dx: number = e.clientX - this.panPrevX;
-			const dy: number = e.clientY - this.panPrevY;
+			const dx: number = (e.clientX - this.panPrevX) / this.zoom;
+			const dy: number = (e.clientY - this.panPrevY) / this.zoom;
 			this.panPrevX = e.clientX;
 			this.panPrevY = e.clientY;
 
-			if (Math.hypot(dx, dy) < 350) {
+			if (Math.hypot(dx, dy) < 400) {
 				this.offsetX += dx;
 				this.offsetY += dy;
 				this.scheduleRedraw();
 			}
+			return;
+		}
+
+		if (!this.isAtBaseZoom()) {
+			this.isDrawing = false;
+			this.current = null;
+			this.isEraserPointerActive = false;
+			this.syncEraserVisualState();
 			return;
 		}
 
@@ -992,7 +1111,9 @@ class InfiniteCanvasView extends ItemView {
 		}
 
 		const eraserStillHeld =
-			this.isEraserPointerEvent(e) && (e.buttons & (1 | 2 | 32)) !== 0;
+			this.isAtBaseZoom() &&
+			this.isEraserPointerEvent(e) &&
+			(e.buttons & (1 | 2 | 32)) !== 0;
 		if (this.isEraserPointerActive !== eraserStillHeld) {
 			this.isEraserPointerActive = eraserStillHeld;
 			this.syncEraserVisualState();
@@ -1001,7 +1122,7 @@ class InfiniteCanvasView extends ItemView {
 
 		if (this.isDrawing) {
 			this.isDrawing = false;
-			if (this.current && this.current.length > 0) {
+			if (this.current && this.current.length > 0 && this.isAtBaseZoom()) {
 				this.commitStroke(this.current);
 			}
 			this.current = null;
@@ -1080,7 +1201,7 @@ class InfiniteCanvasView extends ItemView {
 		const startY: number = Math.floor(viewY0 / minorStep) * minorStep;
 
 		ctx.save();
-		ctx.lineWidth = 1 / Math.max(1, this.dpr);
+		ctx.lineWidth = 1 / Math.max(1, this.dpr * this.zoom);
 
 		ctx.strokeStyle = this.minorGridColor;
 		ctx.beginPath();
@@ -1117,21 +1238,24 @@ class InfiniteCanvasView extends ItemView {
 
 		const ctx: CanvasRenderingContext2D = this.ctx;
 		const dpr: number = this.dpr;
+		const scale: number = dpr * this.zoom;
 
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
 		ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
 		ctx.setTransform(
-			dpr,
+			scale,
 			0,
 			0,
-			dpr,
-			dpr * this.offsetX,
-			dpr * this.offsetY,
+			scale,
+			scale * this.offsetX,
+			scale * this.offsetY,
 		);
 
-		const viewW: number = this.canvas.width / dpr;
-		const viewH: number = this.canvas.height / dpr;
+		const cssW: number = this.canvas.width / dpr;
+		const cssH: number = this.canvas.height / dpr;
+		const viewW: number = cssW / this.zoom;
+		const viewH: number = cssH / this.zoom;
 		const viewX0: number = -this.offsetX;
 		const viewY0: number = -this.offsetY;
 		const viewX1: number = viewX0 + viewW;
@@ -1140,8 +1264,6 @@ class InfiniteCanvasView extends ItemView {
 		this.drawGrid(ctx, viewX0, viewY0, viewX1, viewY1);
 
 		if (this.cacheDirty) {
-			// Pendant l'effacement actif, on rend directement les traits visibles sans
-			// réallouer de canvas ni recalculer le cache à chaque mouvement.
 			for (const entry of this.strokes) {
 				if (
 					entry.maxX < viewX0 ||
