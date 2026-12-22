@@ -1,13 +1,16 @@
 import {
 	App,
 	ItemView,
+	Notice,
 	Plugin,
 	PluginSettingTab,
 	Setting,
+	TFile,
 	WorkspaceLeaf,
 } from 'obsidian';
 
 const VIEW_TYPE = 'infinite-canvas-view';
+const DRAW_FORMAT_VERSION = 1;
 
 type Point = { x: number; y: number; pressure: number };
 type Vec2 = { x: number; y: number };
@@ -20,6 +23,11 @@ type StrokeEntry = {
 	maxY: number;
 };
 
+interface DrawFileData {
+	version: number;
+	strokes: Point[][];
+}
+
 interface InfiniteCanvasSettings {
 	strokeWidth: number;
 }
@@ -30,12 +38,64 @@ const DEFAULT_SETTINGS: InfiniteCanvasSettings = {
 
 function get2dContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
 	const ctx: CanvasRenderingContext2D | null = canvas.getContext('2d');
-	if (!ctx) throw new Error("Impossible d'obtenir un contexte 2D");
+	if (!ctx) throw new Error('Unable to acquire 2D context');
 	return ctx;
+}
+
+function computeStrokeBounds(points: readonly Point[]): {
+	minX: number;
+	minY: number;
+	maxX: number;
+	maxY: number;
+} {
+	let minX = Infinity;
+	let minY = Infinity;
+	let maxX = -Infinity;
+	let maxY = -Infinity;
+
+	for (const p of points) {
+		if (p.x < minX) minX = p.x;
+		if (p.y < minY) minY = p.y;
+		if (p.x > maxX) maxX = p.x;
+		if (p.y > maxY) maxY = p.y;
+	}
+
+	if (!Number.isFinite(minX)) {
+		return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+	}
+
+	return { minX, minY, maxX, maxY };
+}
+
+function createIconSvg(paths: readonly string[], viewBox = '0 0 24 24'): SVGSVGElement {
+	const ns = 'http://www.w3.org/2000/svg';
+	const svg = document.createElementNS(ns, 'svg');
+	svg.setAttribute('viewBox', viewBox);
+	svg.setAttribute('width', '16');
+	svg.setAttribute('height', '16');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('stroke', 'currentColor');
+	svg.setAttribute('stroke-width', '2');
+	svg.setAttribute('stroke-linecap', 'round');
+	svg.setAttribute('stroke-linejoin', 'round');
+
+	for (const d of paths) {
+		const el = document.createElementNS(ns, 'path');
+		el.setAttribute('d', d);
+		svg.appendChild(el);
+	}
+	return svg;
 }
 
 export default class InfiniteCanvasPlugin extends Plugin {
 	settings: InfiniteCanvasSettings = { ...DEFAULT_SETTINGS };
+	private originalOpenLinkText:
+		| App['workspace']['openLinkText']
+		| null = null;
+	private originalLeafOpenFile:
+		| ((file: TFile, openState?: unknown) => Promise<void>)
+		| null = null;
+	private isSwitchingToExistingLeaf = false;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -45,22 +105,144 @@ export default class InfiniteCanvasPlugin extends Plugin {
 			(leaf: WorkspaceLeaf) => new InfiniteCanvasView(leaf, this),
 		);
 
+		this.registerExtensions(['draw'], VIEW_TYPE);
+
+		this.installLeafOpenFileGuard();
+		this.installOpenLinkTextDeduplicator();
+
+		this.registerEvent(
+			this.app.workspace.on('active-leaf-change', (leaf) => {
+				if (this.isSwitchingToExistingLeaf || !leaf) return;
+				if (!(leaf.view instanceof InfiniteCanvasView)) return;
+				const filePath = leaf.view.getLinkedFilePath();
+				if (!filePath) return;
+
+				const duplicate = this.findOpenLeafForFile(filePath, leaf);
+				if (!duplicate) return;
+
+				this.isSwitchingToExistingLeaf = true;
+				void (async () => {
+					try {
+						await this.app.workspace.revealLeaf(duplicate);
+						if (leaf !== duplicate) {
+							leaf.detach();
+						}
+					} finally {
+						this.isSwitchingToExistingLeaf = false;
+					}
+				})();
+			}),
+		);
+
 		this.addRibbonIcon('pencil', 'Infinite canvas', () => {
-			void this.activateView();
+			void this.openNewTemporaryCanvas();
 		});
 
 		this.addCommand({
 			id: 'open-infinite-canvas',
-			name: 'Ouvrir le canvas infini',
+			name: 'Open infinite canvas',
 			callback: () => {
-				void this.activateView();
+				void this.openNewTemporaryCanvas();
 			},
 		});
 
 		this.addSettingTab(new InfiniteCanvasSettingTab(this.app, this));
 	}
 
-	onunload(): void {}
+	onunload(): void {
+		if (this.originalOpenLinkText) {
+			this.app.workspace.openLinkText = this.originalOpenLinkText;
+			this.originalOpenLinkText = null;
+		}
+		if (this.originalLeafOpenFile) {
+			(
+				WorkspaceLeaf.prototype as unknown as {
+					openFile: (file: TFile, openState?: unknown) => Promise<void>;
+				}
+			).openFile = this.originalLeafOpenFile;
+			this.originalLeafOpenFile = null;
+		}
+	}
+
+	private installLeafOpenFileGuard(): void {
+		const plugin = this;
+		const proto = WorkspaceLeaf.prototype as unknown as {
+			openFile: (file: TFile, openState?: unknown) => Promise<void>;
+		};
+		const original = proto.openFile;
+		this.originalLeafOpenFile = original;
+
+		proto.openFile = async function (
+			this: WorkspaceLeaf,
+			file: TFile,
+			openState?: unknown,
+		): Promise<void> {
+			if (
+				!plugin.isSwitchingToExistingLeaf &&
+				file.extension.toLowerCase() === 'draw'
+			) {
+				const existingLeaf = plugin.findOpenLeafForFile(file.path, this);
+				if (existingLeaf) {
+					plugin.isSwitchingToExistingLeaf = true;
+					try {
+						await plugin.app.workspace.revealLeaf(existingLeaf);
+						if (this !== existingLeaf) {
+							this.detach();
+						}
+					} finally {
+						plugin.isSwitchingToExistingLeaf = false;
+					}
+					return;
+				}
+			}
+
+			return original.call(this, file, openState);
+		};
+	}
+
+	private installOpenLinkTextDeduplicator(): void {
+		const workspace = this.app.workspace;
+		const original = workspace.openLinkText.bind(workspace);
+		this.originalOpenLinkText = workspace.openLinkText;
+
+		workspace.openLinkText = async (
+			linktext: string,
+			sourcePath: string,
+			newLeaf?: boolean | 'tab' | 'split' | 'window',
+			openViewState?: Parameters<typeof original>[3],
+		): Promise<void> => {
+			const cleanLink = linktext.split('#')[0]?.split('^')[0]?.trim() ?? '';
+			const resolved = cleanLink
+				? this.app.metadataCache.getFirstLinkpathDest(cleanLink, sourcePath)
+				: null;
+
+			if (resolved && resolved.extension.toLowerCase() === 'draw') {
+				const existingLeaf = this.findOpenLeafForFile(resolved.path);
+				if (existingLeaf) {
+					await workspace.revealLeaf(existingLeaf);
+					return;
+				}
+			}
+
+			return original(linktext, sourcePath, newLeaf, openViewState);
+		};
+	}
+
+	public findOpenLeafForFile(
+		filePath: string,
+		excludeLeaf?: WorkspaceLeaf,
+	): WorkspaceLeaf | null {
+		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
+		for (const leaf of leaves) {
+			if (excludeLeaf && leaf === excludeLeaf) continue;
+			if (leaf.view instanceof InfiniteCanvasView) {
+				if (leaf.view.getLinkedFilePath() === filePath) {
+					return leaf;
+				}
+			}
+		}
+		return null;
+	}
 
 	async loadSettings(): Promise<void> {
 		const loaded: unknown = await this.loadData();
@@ -89,14 +271,14 @@ export default class InfiniteCanvasPlugin extends Plugin {
 		}
 	}
 
-	private async activateView(): Promise<void> {
+	private async openNewTemporaryCanvas(): Promise<void> {
 		const { workspace } = this.app;
-		let leaf: WorkspaceLeaf | null =
-			workspace.getLeavesOfType(VIEW_TYPE)[0] ?? null;
-		if (!leaf) {
-			leaf = workspace.getLeaf(true);
-			await leaf.setViewState({ type: VIEW_TYPE, active: true });
-		}
+		const leaf: WorkspaceLeaf = workspace.getLeaf('tab');
+		await leaf.setViewState({
+			type: VIEW_TYPE,
+			active: true,
+			state: {},
+		});
 		await workspace.revealLeaf(leaf);
 	}
 }
@@ -114,10 +296,8 @@ class InfiniteCanvasSettingTab extends PluginSettingTab {
 		containerEl.empty();
 
 		new Setting(containerEl)
-			.setName('Épaisseur du trait')
-			.setDesc(
-				'Définit l’épaisseur maximale du trait en fonction de la pression du stylet.',
-			)
+			.setName('Stroke width')
+			.setDesc('Sets the maximum stroke thickness based on pen pressure.')
 			.addSlider((slider) =>
 				slider
 					.setLimits(0.5, 20, 0.5)
@@ -131,7 +311,7 @@ class InfiniteCanvasSettingTab extends PluginSettingTab {
 			.addExtraButton((btn) =>
 				btn
 					.setIcon('rotate-ccw')
-					.setTooltip('Réinitialiser par défaut')
+					.setTooltip('Reset to default')
 					.onClick(async () => {
 						this.plugin.settings.strokeWidth =
 							DEFAULT_SETTINGS.strokeWidth;
@@ -149,6 +329,7 @@ class InfiniteCanvasView extends ItemView {
 	private container!: HTMLElement;
 	private zoomSlider!: HTMLInputElement;
 	private zoomLabel!: HTMLElement;
+	private panToggleBtn!: HTMLButtonElement;
 
 	private cache!: HTMLCanvasElement;
 	private cacheCtx!: CanvasRenderingContext2D;
@@ -156,24 +337,32 @@ class InfiniteCanvasView extends ItemView {
 	private cacheMinY = 0;
 	private cacheW = 0;
 	private cacheH = 0;
+
 	private cacheDirty = false;
+	private cacheRebuildRafId: number | null = null;
+	private cacheRebuildIndex = 0;
+	private cacheRebuildMinX = Infinity;
+	private cacheRebuildMinY = Infinity;
+	private cacheRebuildMaxX = -Infinity;
+	private cacheRebuildMaxY = -Infinity;
+	private cacheRebuildStarted = false;
 
 	private strokes: StrokeEntry[] = [];
 	private current: Point[] | null = null;
 
-	// Dernière position connue du pointeur, en coordonnées locales CSS.
+	private linkedFile: TFile | null = null;
+	private saveTimer: number | null = null;
+	private panToolActive = false;
+
 	private hoverPos: Vec2 | null = null;
 	private smoothedPressure = 0.5;
 
 	private offsetX = 0;
 	private offsetY = 0;
-	// 1.0 = zoom minimal (valeur de base actuelle, écriture autorisée).
-	// < 1.0 = dézoomé (déplacement uniquement).
 	private zoom = 1.0;
 	private readonly minZoom = 0.25;
 	private readonly maxZoom = 1.0;
 
-	// Pan au clic molette maintenu (ou clic-glisser quand dézoomé)
 	private isPanning = false;
 	private panPrevX = 0;
 	private panPrevY = 0;
@@ -204,17 +393,196 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	getDisplayText(): string {
-		return 'Infinite canvas';
+		return this.linkedFile ? this.linkedFile.basename : 'Infinite canvas';
 	}
 
 	getIcon(): string {
 		return 'pencil';
 	}
 
+	public getLinkedFilePath(): string | null {
+		return this.linkedFile ? this.linkedFile.path : null;
+	}
+
 	public refreshSettings(): void {
 		this.syncThemeColors();
-		this.rebuildCacheFromStrokes();
+		this.startChunkedCacheRebuild();
 		this.scheduleRedraw();
+	}
+
+	private serializeStrokes(): string {
+		const payload: DrawFileData = {
+			version: DRAW_FORMAT_VERSION,
+			strokes: this.strokes.map((entry) => entry.points),
+		};
+		return JSON.stringify(payload);
+	}
+
+	private scheduleAutoSaveIfLinked(): void {
+		if (!this.linkedFile) return;
+
+		if (this.saveTimer !== null) {
+			window.clearTimeout(this.saveTimer);
+		}
+		const targetFile = this.linkedFile;
+		this.saveTimer = window.setTimeout(() => {
+			this.saveTimer = null;
+			const serialized = this.serializeStrokes();
+			void this.app.vault.modify(targetFile, serialized).catch((err: unknown) => {
+				const message = err instanceof Error ? err.message : 'Unknown error';
+				new Notice(`Save failed: ${message}`);
+			});
+		}, 350);
+	}
+
+	async setState(
+		state: Record<string, unknown>,
+		result: { history: boolean },
+	): Promise<void> {
+		await super.setState(state, result);
+		const filePath = typeof state.file === 'string' ? state.file : null;
+		if (!filePath) {
+			this.linkedFile = null;
+			this.leaf.updateHeader();
+			return;
+		}
+
+		const existingLeaf = this.plugin.findOpenLeafForFile(filePath, this.leaf);
+		if (existingLeaf) {
+			await this.app.workspace.revealLeaf(existingLeaf);
+			if (this.leaf !== existingLeaf) {
+				this.leaf.detach();
+			}
+			return;
+		}
+
+		const abstract = this.app.vault.getAbstractFileByPath(filePath);
+		if (!(abstract instanceof TFile)) return;
+
+		this.linkedFile = abstract;
+		this.leaf.updateHeader();
+
+		try {
+			const content = await this.app.vault.read(abstract);
+			if (content.trim().length === 0) {
+				this.strokes = [];
+				this.startChunkedCacheRebuild();
+				this.scheduleRedraw();
+				return;
+			}
+			const parsed: unknown = JSON.parse(content);
+			const loadedStrokes: StrokeEntry[] = [];
+			if (parsed && typeof parsed === 'object') {
+				const record = parsed as Partial<DrawFileData>;
+				if (Array.isArray(record.strokes)) {
+					for (const rawStroke of record.strokes) {
+						if (!Array.isArray(rawStroke) || rawStroke.length === 0) continue;
+						const pts: Point[] = [];
+						for (const rawPt of rawStroke) {
+							if (
+								rawPt &&
+								typeof rawPt === 'object' &&
+								typeof (rawPt as Point).x === 'number' &&
+								typeof (rawPt as Point).y === 'number'
+							) {
+								pts.push({
+									x: (rawPt as Point).x,
+									y: (rawPt as Point).y,
+									pressure:
+										typeof (rawPt as Point).pressure === 'number'
+											? (rawPt as Point).pressure
+											: 0.5,
+								});
+							}
+						}
+						if (pts.length > 0) {
+							const bounds = computeStrokeBounds(pts);
+							loadedStrokes.push({ points: pts, ...bounds });
+						}
+					}
+				}
+			}
+			this.strokes = loadedStrokes;
+			this.startChunkedCacheRebuild();
+			this.scheduleRedraw();
+		} catch {
+			// Empty or non-JSON file: keep canvas ready
+		}
+	}
+
+	getState(): Record<string, unknown> {
+		const base = super.getState();
+		if (this.linkedFile) {
+			return { ...base, file: this.linkedFile.path };
+		}
+		return base;
+	}
+
+	private isPanLocked(): boolean {
+		return !this.isAtBaseZoom();
+	}
+
+	private isEffectivePanActive(): boolean {
+		return this.panToolActive || this.isPanLocked();
+	}
+
+	private goToSpawn(): void {
+		this.offsetX = 0;
+		this.offsetY = 0;
+		this.zoom = this.maxZoom;
+		this.isPanning = false;
+		this.isDrawing = false;
+		this.current = null;
+		this.canvas?.removeClass('panning');
+		this.syncPanButtonUi();
+		this.syncCursorAndZoomUi();
+		this.scheduleRedraw();
+	}
+
+	private setPanToolActive(active: boolean): void {
+		if (this.isPanLocked() && !active) {
+			this.syncPanButtonUi();
+			return;
+		}
+		this.panToolActive = active;
+		if (this.isEffectivePanActive()) {
+			this.isDrawing = false;
+			this.current = null;
+			this.isEraserPointerActive = false;
+			this.syncEraserVisualState();
+		} else {
+			this.isPanning = false;
+			this.canvas?.removeClass('panning');
+		}
+		this.syncPanButtonUi();
+		this.syncCursorAndZoomUi();
+		this.scheduleRedraw();
+	}
+
+	private syncPanButtonUi(): void {
+		if (!this.panToggleBtn) return;
+		const locked = this.isPanLocked();
+		const active = this.isEffectivePanActive();
+
+		this.panToggleBtn.disabled = locked;
+		this.panToggleBtn.toggleClass('is-active', active);
+		this.panToggleBtn.toggleClass('is-locked', locked);
+		this.panToggleBtn.setAttribute(
+			'aria-pressed',
+			active ? 'true' : 'false',
+		);
+		this.panToggleBtn.setAttribute(
+			'aria-disabled',
+			locked ? 'true' : 'false',
+		);
+		this.panToggleBtn.style.background = active
+			? 'var(--interactive-accent)'
+			: 'transparent';
+		this.panToggleBtn.style.color = active
+			? 'var(--text-on-accent)'
+			: 'var(--text-normal)';
+		this.panToggleBtn.style.opacity = locked ? '0.85' : '1';
+		this.panToggleBtn.style.cursor = locked ? 'not-allowed' : 'pointer';
 	}
 
 	private isAtBaseZoom(): boolean {
@@ -245,6 +613,7 @@ class InfiniteCanvasView extends ItemView {
 			this.syncEraserVisualState();
 		}
 
+		this.syncPanButtonUi();
 		this.syncCursorAndZoomUi();
 		this.scheduleRedraw();
 	}
@@ -258,8 +627,8 @@ class InfiniteCanvasView extends ItemView {
 		}
 		if (!this.canvas) return;
 
-		if (!this.isAtBaseZoom()) {
-			this.canvas.style.cursor = 'grab';
+		if (this.isEffectivePanActive()) {
+			this.canvas.style.cursor = this.isPanning ? 'grabbing' : 'grab';
 		} else {
 			const cursorSvg =
 				'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.5" fill="white" stroke="#202020" stroke-width="1.5"/></svg>';
@@ -267,7 +636,7 @@ class InfiniteCanvasView extends ItemView {
 		}
 	}
 
-	private createZoomControls(): void {
+	private createTopToolbar(): void {
 		const bar: HTMLDivElement = this.container.createDiv({
 			cls: 'infinite-canvas-zoom-bar',
 		});
@@ -277,19 +646,69 @@ class InfiniteCanvasView extends ItemView {
 		bar.style.zIndex = '10';
 		bar.style.display = 'flex';
 		bar.style.alignItems = 'center';
-		bar.style.gap = '8px';
+		bar.style.gap = '6px';
 		bar.style.padding = '6px 10px';
 		bar.style.borderRadius = '8px';
 		bar.style.background = 'var(--background-secondary)';
 		bar.style.border = '1px solid var(--background-modifier-border)';
 		bar.style.fontSize = '12px';
+		bar.style.touchAction = 'none';
+
+		const stopPointerPropagation = (e: PointerEvent): void => {
+			e.stopPropagation();
+		};
+
+		this.panToggleBtn = bar.createEl('button');
+		this.panToggleBtn.type = 'button';
+		this.panToggleBtn.setAttribute('aria-label', 'Pan mode');
+		this.panToggleBtn.style.padding = '4px 6px';
+		this.panToggleBtn.style.borderRadius = '6px';
+		this.panToggleBtn.style.display = 'inline-flex';
+		this.panToggleBtn.style.alignItems = 'center';
+		this.panToggleBtn.appendChild(
+			createIconSvg([
+				'M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2',
+				'M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2',
+				'M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8',
+				'M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15',
+			]),
+		);
+		this.syncPanButtonUi();
+		this.registerDomEvent(this.panToggleBtn, 'pointerdown', (e: PointerEvent) => {
+			e.stopPropagation();
+			e.preventDefault();
+			if (this.isPanLocked()) return;
+			this.setPanToolActive(!this.panToolActive);
+		});
+
+		const spawnBtn = bar.createEl('button');
+		spawnBtn.type = 'button';
+		spawnBtn.setAttribute('aria-label', 'Spawn');
+		spawnBtn.style.cursor = 'pointer';
+		spawnBtn.style.padding = '4px 6px';
+		spawnBtn.style.borderRadius = '6px';
+		spawnBtn.style.display = 'inline-flex';
+		spawnBtn.style.alignItems = 'center';
+		spawnBtn.appendChild(
+			createIconSvg([
+				'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8',
+				'M3 3v5h5',
+				'M12 8v8',
+				'M8 12h8',
+			]),
+		);
+		this.registerDomEvent(spawnBtn, 'pointerdown', (e: PointerEvent) => {
+			e.stopPropagation();
+			e.preventDefault();
+			this.goToSpawn();
+		});
 
 		this.zoomSlider = bar.createEl('input', { type: 'range' });
 		this.zoomSlider.min = String(this.minZoom);
 		this.zoomSlider.max = String(this.maxZoom);
 		this.zoomSlider.step = '0.05';
 		this.zoomSlider.value = String(this.zoom);
-		this.zoomSlider.style.width = '110px';
+		this.zoomSlider.style.width = '100px';
 		this.zoomSlider.style.cursor = 'pointer';
 
 		this.zoomLabel = bar.createEl('span', { text: '100%' });
@@ -300,9 +719,7 @@ class InfiniteCanvasView extends ItemView {
 		this.registerDomEvent(this.zoomSlider, 'input', () => {
 			this.setZoom(Number(this.zoomSlider.value));
 		});
-		this.registerDomEvent(this.zoomSlider, 'pointerdown', (e: PointerEvent) => {
-			e.stopPropagation();
-		});
+		this.registerDomEvent(this.zoomSlider, 'pointerdown', stopPointerPropagation);
 	}
 
 	private isDarkTheme(style: CSSStyleDeclaration): boolean {
@@ -312,7 +729,7 @@ class InfiniteCanvasView extends ItemView {
 		const match: RegExpMatchArray | null = bg.match(
 			/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i,
 		);
-		if (match && match[1] && match[2] && match[3]) {
+		if (match?.[1] && match[2] && match[3]) {
 			const r: number = Number(match[1]);
 			const g: number = Number(match[2]);
 			const b: number = Number(match[3]);
@@ -339,7 +756,10 @@ class InfiniteCanvasView extends ItemView {
 	private getLineWidth(pressure: number): number {
 		const clamped: number = Math.max(0.05, Math.min(1, pressure));
 		const curve: number = Math.pow(clamped, 0.65);
-		const baseWidth: number = Math.max(1.2, this.plugin.settings.strokeWidth * 0.32);
+		const baseWidth: number = Math.max(
+			1.2,
+			this.plugin.settings.strokeWidth * 0.32,
+		);
 		const variableRange: number = this.plugin.settings.strokeWidth * 0.85;
 		return baseWidth + curve * variableRange;
 	}
@@ -363,7 +783,11 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private isEraserEngaged(): boolean {
-		return this.isAtBaseZoom() && this.isEraserPointerActive;
+		return (
+			!this.isEffectivePanActive() &&
+			this.isAtBaseZoom() &&
+			this.isEraserPointerActive
+		);
 	}
 
 	private syncEraserVisualState(): void {
@@ -384,8 +808,10 @@ class InfiniteCanvasView extends ItemView {
 		this.activePointerType = null;
 		this.canvas.removeClass('panning');
 		this.canvas.removeClass('erasing');
+		this.syncPanButtonUi();
+		this.syncCursorAndZoomUi();
 		if (this.cacheDirty) {
-			this.rebuildCacheFromStrokes();
+			this.startChunkedCacheRebuild();
 		}
 	}
 
@@ -395,7 +821,7 @@ class InfiniteCanvasView extends ItemView {
 		this.container.addClass('infinite-canvas-container');
 		this.container.style.position = 'relative';
 
-		this.createZoomControls();
+		this.createTopToolbar();
 
 		this.canvas = this.container.createEl('canvas');
 		this.canvas.addClass('infinite-canvas');
@@ -418,7 +844,7 @@ class InfiniteCanvasView extends ItemView {
 		this.registerEvent(
 			this.app.workspace.on('css-change', () => {
 				this.syncThemeColors();
-				this.rebuildCacheFromStrokes();
+				this.startChunkedCacheRebuild();
 				this.scheduleRedraw();
 			}),
 		);
@@ -449,19 +875,24 @@ class InfiniteCanvasView extends ItemView {
 				this.isEraserPointerActive = false;
 				this.syncEraserVisualState();
 				if (this.cacheDirty) {
-					this.rebuildCacheFromStrokes();
+					this.startChunkedCacheRebuild();
 				}
 				this.scheduleRedraw();
 			}
 		});
 
-		this.registerDomEvent(this.canvas, 'wheel', (e: WheelEvent) => {
-			e.preventDefault();
-			this.updateRect();
-			const local: Vec2 = this.screenToLocal(e.clientX, e.clientY);
-			const factor: number = e.deltaY < 0 ? 1.08 : 1 / 1.08;
-			this.setZoom(this.zoom * factor, local);
-		}, { passive: false });
+		this.registerDomEvent(
+			this.canvas,
+			'wheel',
+			(e: WheelEvent) => {
+				e.preventDefault();
+				this.updateRect();
+				const local: Vec2 = this.screenToLocal(e.clientX, e.clientY);
+				const factor: number = e.deltaY < 0 ? 1.08 : 1 / 1.08;
+				this.setZoom(this.zoom * factor, local);
+			},
+			{ passive: false },
+		);
 
 		this.registerDomEvent(this.canvas, 'mousedown', (e: MouseEvent) => {
 			if (e.button === 1) e.preventDefault();
@@ -498,6 +929,11 @@ class InfiniteCanvasView extends ItemView {
 			window.cancelAnimationFrame(this.rafId);
 			this.rafId = null;
 		}
+		this.cancelCacheRebuild();
+		if (this.saveTimer !== null) {
+			window.clearTimeout(this.saveTimer);
+			this.saveTimer = null;
+		}
 	}
 
 	private scheduleResize(): void {
@@ -521,6 +957,7 @@ class InfiniteCanvasView extends ItemView {
 	}
 
 	private initCache(): void {
+		this.cancelCacheRebuild();
 		const size = 1500;
 		this.cacheMinX = -size / 2;
 		this.cacheMinY = -size / 2;
@@ -530,6 +967,86 @@ class InfiniteCanvasView extends ItemView {
 		this.cacheCtx = get2dContext(this.cache);
 		this.cacheDirty = false;
 	}
+
+	private cancelCacheRebuild(): void {
+		if (this.cacheRebuildRafId !== null) {
+			window.cancelAnimationFrame(this.cacheRebuildRafId);
+			this.cacheRebuildRafId = null;
+		}
+		this.cacheRebuildStarted = false;
+	}
+
+	private startChunkedCacheRebuild(): void {
+		this.cancelCacheRebuild();
+		this.cacheDirty = true;
+		this.cacheRebuildIndex = 0;
+		this.cacheRebuildMinX = Infinity;
+		this.cacheRebuildMinY = Infinity;
+		this.cacheRebuildMaxX = -Infinity;
+		this.cacheRebuildMaxY = -Infinity;
+		this.cacheRebuildStarted = false;
+
+		if (this.strokes.length === 0) {
+			this.initCache();
+			return;
+		}
+
+		this.cacheRebuildRafId = window.requestAnimationFrame(this.stepCacheRebuild);
+	}
+
+	private stepCacheRebuild = (): void => {
+		this.cacheRebuildRafId = null;
+
+		if (!this.cacheRebuildStarted) {
+			for (const entry of this.strokes) {
+				if (entry.minX < this.cacheRebuildMinX) this.cacheRebuildMinX = entry.minX;
+				if (entry.minY < this.cacheRebuildMinY) this.cacheRebuildMinY = entry.minY;
+				if (entry.maxX > this.cacheRebuildMaxX) this.cacheRebuildMaxX = entry.maxX;
+				if (entry.maxY > this.cacheRebuildMaxY) this.cacheRebuildMaxY = entry.maxY;
+			}
+
+			const size = 1500;
+			this.cacheMinX = -size / 2;
+			this.cacheMinY = -size / 2;
+			this.cacheW = size;
+			this.cacheH = size;
+			this.cache = this.makeCache(size, size);
+			this.cacheCtx = get2dContext(this.cache);
+
+			const margin: number = Math.max(12, this.plugin.settings.strokeWidth + 8);
+			if (Number.isFinite(this.cacheRebuildMinX)) {
+				this.ensureCacheCovers(
+					this.cacheRebuildMinX - margin,
+					this.cacheRebuildMinY - margin,
+					this.cacheRebuildMaxX + margin,
+					this.cacheRebuildMaxY + margin,
+				);
+			}
+			this.cacheRebuildStarted = true;
+		}
+
+		const budgetMs = 6;
+		const startTime = performance.now();
+
+		while (this.cacheRebuildIndex < this.strokes.length) {
+			const entry = this.strokes[this.cacheRebuildIndex];
+			this.cacheRebuildIndex += 1;
+			if (entry) {
+				this.drawStrokeIntoCache(entry.points);
+			}
+			if (performance.now() - startTime >= budgetMs) {
+				break;
+			}
+		}
+
+		if (this.cacheRebuildIndex < this.strokes.length) {
+			this.cacheRebuildRafId = window.requestAnimationFrame(this.stepCacheRebuild);
+		} else {
+			this.cacheDirty = false;
+			this.cacheRebuildStarted = false;
+			this.scheduleRedraw();
+		}
+	};
 
 	private ensureCacheCovers(
 		minX: number,
@@ -573,35 +1090,6 @@ class InfiniteCanvasView extends ItemView {
 		this.cacheMinY = needMinY;
 		this.cacheW = newW;
 		this.cacheH = newH;
-	}
-
-	private rebuildCacheFromStrokes(): void {
-		this.initCache();
-		if (this.strokes.length === 0) return;
-
-		let minX = Infinity;
-		let minY = Infinity;
-		let maxX = -Infinity;
-		let maxY = -Infinity;
-
-		for (const entry of this.strokes) {
-			if (entry.minX < minX) minX = entry.minX;
-			if (entry.minY < minY) minY = entry.minY;
-			if (entry.maxX > maxX) maxX = entry.maxX;
-			if (entry.maxY > maxY) maxY = entry.maxY;
-		}
-
-		const margin: number = Math.max(12, this.plugin.settings.strokeWidth + 8);
-		this.ensureCacheCovers(
-			minX - margin,
-			minY - margin,
-			maxX + margin,
-			maxY + margin,
-		);
-
-		for (const entry of this.strokes) {
-			this.drawStrokeIntoCache(entry.points);
-		}
 	}
 
 	private drawStrokeIntoCache(points: readonly Point[]): void {
@@ -669,7 +1157,13 @@ class InfiniteCanvasView extends ItemView {
 		const first: Point | undefined = spaced[0];
 		if (!first) return [];
 		if (len === 1) {
-			return [{ x: first.x, y: first.y, pressure: Math.max(first.pressure, 0.55) }];
+			return [
+				{
+					x: first.x,
+					y: first.y,
+					pressure: Math.max(first.pressure, 0.55),
+				},
+			];
 		}
 
 		const last: Point | undefined = spaced[len - 1];
@@ -720,7 +1214,10 @@ class InfiniteCanvasView extends ItemView {
 		return samples;
 	}
 
-	private renderStroke(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
+	private renderStroke(
+		ctx: CanvasRenderingContext2D,
+		points: readonly Point[],
+	): void {
 		if (points.length === 0) return;
 
 		ctx.save();
@@ -759,10 +1256,18 @@ class InfiniteCanvasView extends ItemView {
 		}
 
 		if (samples.length === 1) {
-			const p = samples[0]!;
-			ctx.beginPath();
-			ctx.arc(p.x, p.y, Math.max(1.4, this.getLineWidth(p.pressure) / 2), 0, Math.PI * 2);
-			ctx.fill();
+			const p = samples[0];
+			if (p) {
+				ctx.beginPath();
+				ctx.arc(
+					p.x,
+					p.y,
+					Math.max(1.4, this.getLineWidth(p.pressure) / 2),
+					0,
+					Math.PI * 2,
+				);
+				ctx.fill();
+			}
 			ctx.restore();
 			return;
 		}
@@ -789,11 +1294,12 @@ class InfiniteCanvasView extends ItemView {
 		this.offsetX = 0;
 		this.offsetY = 0;
 		this.initCache();
+		this.scheduleAutoSaveIfLinked();
 		this.scheduleRedraw();
 	}
 
 	private eraseAt(worldX: number, worldY: number): void {
-		if (!this.isAtBaseZoom()) return;
+		if (!this.isAtBaseZoom() || this.isEffectivePanActive()) return;
 
 		const margin: number = this.eraserRadius + this.plugin.settings.strokeWidth;
 		const r2: number = this.eraserRadius * this.eraserRadius;
@@ -838,6 +1344,7 @@ class InfiniteCanvasView extends ItemView {
 
 		if (this.strokes.length !== initialLen) {
 			this.cacheDirty = true;
+			this.scheduleAutoSaveIfLinked();
 		}
 	}
 
@@ -878,7 +1385,7 @@ class InfiniteCanvasView extends ItemView {
 		}
 
 		if (dprChanged && this.strokes.length > 0) {
-			this.rebuildCacheFromStrokes();
+			this.startChunkedCacheRebuild();
 		}
 
 		this.scheduleRedraw();
@@ -954,8 +1461,10 @@ class InfiniteCanvasView extends ItemView {
 		this.hoverPos = this.screenToLocal(e.clientX, e.clientY);
 		this.canvas.focus({ preventScroll: true });
 
-		// Déplacement : clic molette OU n'importe quel clic/trait quand dézoomé (< 100%)
-		if (e.button === 1 || (!this.isAtBaseZoom() && e.button === 0)) {
+		const shouldPan =
+			e.button === 1 || (this.isEffectivePanActive() && e.button === 0);
+
+		if (shouldPan) {
 			e.preventDefault();
 			if (this.isDrawing && this.current && this.current.length > 0) {
 				this.commitStroke(this.current);
@@ -970,12 +1479,12 @@ class InfiniteCanvasView extends ItemView {
 			this.panPrevY = e.clientY;
 			this.canvas.addClass('panning');
 			this.syncEraserVisualState();
+			this.syncCursorAndZoomUi();
 			this.safeSetPointerCapture(e.pointerId);
 			this.scheduleRedraw();
 			return;
 		}
 
-		// Écriture / gomme uniquement au zoom minimal (100%)
 		if (!this.isAtBaseZoom()) {
 			return;
 		}
@@ -987,10 +1496,15 @@ class InfiniteCanvasView extends ItemView {
 			this.isDrawing = false;
 			this.isPanning = false;
 			this.current = null;
-			this.isEraserPointerActive = this.isEraserPointerEvent(e);
+			this.isEraserPointerActive = true;
 			this.syncEraserVisualState();
 			if (e.pressure > 0) {
-				const pt: Point = this.screenToWorld(e.clientX, e.clientY, e.pressure, true);
+				const pt: Point = this.screenToWorld(
+					e.clientX,
+					e.clientY,
+					e.pressure,
+					true,
+				);
 				this.eraseAt(pt.x, pt.y);
 			}
 			this.scheduleRedraw();
@@ -1022,13 +1536,14 @@ class InfiniteCanvasView extends ItemView {
 		if (this.isPanning) {
 			if (
 				(e.buttons & 4) === 0 &&
-				this.isAtBaseZoom() &&
+				!this.isEffectivePanActive() &&
 				e.pointerType === 'mouse'
 			) {
 				this.isPanning = false;
 				this.canvas.removeClass('panning');
 				this.activePointerId = null;
 				this.activePointerType = null;
+				this.syncCursorAndZoomUi();
 				this.safeReleasePointerCapture(e.pointerId);
 				this.scheduleRedraw();
 				return;
@@ -1052,7 +1567,7 @@ class InfiniteCanvasView extends ItemView {
 			return;
 		}
 
-		if (!this.isAtBaseZoom()) {
+		if (this.isEffectivePanActive()) {
 			this.isDrawing = false;
 			this.current = null;
 			this.isEraserPointerActive = false;
@@ -1061,8 +1576,14 @@ class InfiniteCanvasView extends ItemView {
 		}
 
 		const pointerEraserNow: boolean = this.isEraserPointerEvent(e);
+		const eraserChanged = this.isEraserPointerActive !== pointerEraserNow;
 		this.isEraserPointerActive = pointerEraserNow;
-		this.syncEraserVisualState();
+		if (eraserChanged) {
+			this.syncEraserVisualState();
+			if (!pointerEraserNow && this.cacheDirty && this.cacheRebuildRafId === null) {
+				this.startChunkedCacheRebuild();
+			}
+		}
 
 		if (this.isEraserEngaged()) {
 			this.isDrawing = false;
@@ -1071,19 +1592,15 @@ class InfiniteCanvasView extends ItemView {
 			if (isTouching) {
 				const pt: Point = this.screenToWorld(e.clientX, e.clientY, e.pressure);
 				this.eraseAt(pt.x, pt.y);
-			} else if (this.cacheDirty) {
-				this.rebuildCacheFromStrokes();
 			}
 			this.scheduleRedraw();
 			return;
 		}
 
-		if (this.cacheDirty) {
-			this.rebuildCacheFromStrokes();
-		}
-
 		if (!this.isDrawing || !this.current) {
-			this.scheduleRedraw();
+			if (eraserChanged) {
+				this.scheduleRedraw();
+			}
 			return;
 		}
 		if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
@@ -1107,11 +1624,12 @@ class InfiniteCanvasView extends ItemView {
 		if (this.isPanning) {
 			this.isPanning = false;
 			this.canvas.removeClass('panning');
+			this.syncCursorAndZoomUi();
 			this.scheduleRedraw();
 		}
 
 		const eraserStillHeld =
-			this.isAtBaseZoom() &&
+			!this.isEffectivePanActive() &&
 			this.isEraserPointerEvent(e) &&
 			(e.buttons & (1 | 2 | 32)) !== 0;
 		if (this.isEraserPointerActive !== eraserStillHeld) {
@@ -1129,8 +1647,8 @@ class InfiniteCanvasView extends ItemView {
 			this.scheduleRedraw();
 		}
 
-		if (this.cacheDirty) {
-			this.rebuildCacheFromStrokes();
+		if (this.cacheDirty && this.cacheRebuildRafId === null) {
+			this.startChunkedCacheRebuild();
 		}
 
 		this.activePointerId = null;
@@ -1154,7 +1672,7 @@ class InfiniteCanvasView extends ItemView {
 				this.canvas.setPointerCapture(pointerId);
 			}
 		} catch {
-			// Ignoré si le pointeur n'est plus actif sur la cible
+			// Ignore if pointer is no longer active on target
 		}
 	}
 
@@ -1164,27 +1682,22 @@ class InfiniteCanvasView extends ItemView {
 				this.canvas.releasePointerCapture(pointerId);
 			}
 		} catch {
-			// Ignoré si déjà relâché
+			// Ignore if already released
 		}
 	}
 
 	private commitStroke(points: Point[]): void {
-		let minX = Infinity;
-		let minY = Infinity;
-		let maxX = -Infinity;
-		let maxY = -Infinity;
-
-		for (const p of points) {
-			if (p.x < minX) minX = p.x;
-			if (p.y < minY) minY = p.y;
-			if (p.x > maxX) maxX = p.x;
-			if (p.y > maxY) maxY = p.y;
-		}
-
+		const bounds = computeStrokeBounds(points);
 		const r: number = Math.max(12, this.plugin.settings.strokeWidth + 8);
-		this.ensureCacheCovers(minX - r, minY - r, maxX + r, maxY + r);
+		this.ensureCacheCovers(
+			bounds.minX - r,
+			bounds.minY - r,
+			bounds.maxX + r,
+			bounds.maxY + r,
+		);
 		this.drawStrokeIntoCache(points);
-		this.strokes.push({ points, minX, minY, maxX, maxY });
+		this.strokes.push({ points, ...bounds });
+		this.scheduleAutoSaveIfLinked();
 	}
 
 	private drawGrid(
@@ -1309,7 +1822,13 @@ class InfiniteCanvasView extends ItemView {
 			ctx.save();
 			ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 			ctx.beginPath();
-			ctx.arc(this.hoverPos.x, this.hoverPos.y, this.eraserRadius, 0, Math.PI * 2);
+			ctx.arc(
+				this.hoverPos.x,
+				this.hoverPos.y,
+				this.eraserRadius,
+				0,
+				Math.PI * 2,
+			);
 			ctx.fillStyle = 'rgba(239, 68, 68, 0.18)';
 			ctx.fill();
 			ctx.lineWidth = 1.5;
