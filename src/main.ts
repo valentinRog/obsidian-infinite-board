@@ -1,10 +1,12 @@
 import {
 	App,
 	ItemView,
+	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
 	Setting,
+	TAbstractFile,
 	TFile,
 	WorkspaceLeaf,
 } from 'obsidian';
@@ -85,6 +87,83 @@ function createIconSvg(paths: readonly string[], viewBox = '0 0 24 24'): SVGSVGE
 		svg.appendChild(el);
 	}
 	return svg;
+}
+
+function sanitizeDrawFilename(raw: string): string {
+	const trimmed = raw.trim().replace(/[\\/:*?"<>|]/g, '-');
+	const withoutExt = trimmed.toLowerCase().endsWith('.draw')
+		? trimmed.slice(0, -5)
+		: trimmed;
+	const safe = withoutExt.trim() || 'canvas';
+	return `${safe}.draw`;
+}
+
+class SaveNameModal extends Modal {
+	private value = '';
+	private submitted = false;
+	private readonly onSubmit: (name: string) => void;
+
+	constructor(app: App, initialName: string, onSubmit: (name: string) => void) {
+		super(app);
+		this.value = initialName;
+		this.onSubmit = onSubmit;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl('h3', { text: 'Save infinite canvas' });
+
+		let inputEl!: HTMLInputElement;
+		new Setting(contentEl)
+			.setName('File name')
+			.setDesc('Saved in the vault root with the .draw extension.')
+			.addText((text) => {
+				inputEl = text.inputEl;
+				text
+					.setPlaceholder('my-sketch')
+					.setValue(this.value)
+					.onChange((val) => {
+						this.value = val;
+					});
+				inputEl.addEventListener('keydown', (e: KeyboardEvent) => {
+					if (e.key === 'Enter') {
+						e.preventDefault();
+						this.confirm();
+					}
+				});
+			});
+
+		const btnRow = contentEl.createDiv({
+			attr: {
+				style: 'display:flex;justify-content:flex-end;gap:8px;margin-top:12px;',
+			},
+		});
+
+		const cancelBtn = btnRow.createEl('button', { text: 'Cancel' });
+		cancelBtn.type = 'button';
+		cancelBtn.addEventListener('click', () => this.close());
+
+		const saveBtn = btnRow.createEl('button', {
+			text: 'Save',
+			cls: 'mod-cta',
+		});
+		saveBtn.type = 'button';
+		saveBtn.addEventListener('click', () => this.confirm());
+
+		window.requestAnimationFrame(() => {
+			inputEl.focus();
+			inputEl.select();
+		});
+	}
+
+	private confirm(): void {
+		if (this.submitted) return;
+		this.submitted = true;
+		const name = this.value;
+		this.close();
+		this.onSubmit(name);
+	}
 }
 
 export default class InfiniteCanvasPlugin extends Plugin {
@@ -330,6 +409,7 @@ class InfiniteCanvasView extends ItemView {
 	private zoomSlider!: HTMLInputElement;
 	private zoomLabel!: HTMLElement;
 	private panToggleBtn!: HTMLButtonElement;
+	private saveBtn!: HTMLButtonElement;
 
 	private cache!: HTMLCanvasElement;
 	private cacheCtx!: CanvasRenderingContext2D;
@@ -418,21 +498,83 @@ class InfiniteCanvasView extends ItemView {
 		return JSON.stringify(payload);
 	}
 
+	private flushSaveNow(): Promise<void> {
+		if (!this.linkedFile) return Promise.resolve();
+		if (this.saveTimer !== null) {
+			window.clearTimeout(this.saveTimer);
+			this.saveTimer = null;
+		}
+		const targetFile = this.linkedFile;
+		const serialized = this.serializeStrokes();
+		return this.app.vault.modify(targetFile, serialized).catch((err: unknown) => {
+			const message = err instanceof Error ? err.message : 'Unknown error';
+			new Notice(`Save failed: ${message}`);
+		});
+	}
+
 	private scheduleAutoSaveIfLinked(): void {
 		if (!this.linkedFile) return;
 
 		if (this.saveTimer !== null) {
 			window.clearTimeout(this.saveTimer);
 		}
-		const targetFile = this.linkedFile;
 		this.saveTimer = window.setTimeout(() => {
 			this.saveTimer = null;
-			const serialized = this.serializeStrokes();
-			void this.app.vault.modify(targetFile, serialized).catch((err: unknown) => {
-				const message = err instanceof Error ? err.message : 'Unknown error';
-				new Notice(`Save failed: ${message}`);
-			});
+			void this.flushSaveNow();
 		}, 350);
+	}
+
+	private promptSaveAsNewFile(): void {
+		if (this.linkedFile) return;
+		new SaveNameModal(this.app, 'canvas', (rawName) => {
+			void this.createAndBindFile(rawName);
+		}).open();
+	}
+
+	private async createAndBindFile(rawName: string): Promise<void> {
+		if (this.linkedFile) return;
+		const fileName = sanitizeDrawFilename(rawName);
+		const existing = this.app.vault.getAbstractFileByPath(fileName);
+		if (existing instanceof TFile) {
+			const existingLeaf = this.plugin.findOpenLeafForFile(existing.path, this.leaf);
+			if (existingLeaf) {
+				await this.app.workspace.revealLeaf(existingLeaf);
+				new Notice(`"${existing.basename}" is already open.`);
+				return;
+			}
+			this.linkedFile = existing;
+			await this.flushSaveNow();
+			this.leaf.updateHeader();
+			this.syncSaveButtonUi();
+			new Notice(`Saved to ${existing.path}`);
+			return;
+		}
+
+		try {
+			const created = await this.app.vault.create(fileName, this.serializeStrokes());
+			this.linkedFile = created;
+			this.leaf.updateHeader();
+			this.syncSaveButtonUi();
+			new Notice(`Saved to ${created.path}`);
+		} catch (err: unknown) {
+			const message = err instanceof Error ? err.message : 'Unknown error';
+			new Notice(`Create failed: ${message}`);
+		}
+	}
+
+	private syncSaveButtonUi(): void {
+		if (!this.saveBtn) return;
+		const isSaved = this.linkedFile !== null;
+		this.saveBtn.disabled = isSaved;
+		this.saveBtn.toggleClass('is-disabled', isSaved);
+		this.saveBtn.setAttribute('aria-disabled', isSaved ? 'true' : 'false');
+		this.saveBtn.title = isSaved
+			? `Saved (${this.linkedFile?.path})`
+			: 'Save canvas as .draw file';
+		this.saveBtn.style.background = 'transparent';
+		this.saveBtn.style.color = 'var(--text-normal)';
+		this.saveBtn.style.opacity = isSaved ? '0.45' : '1';
+		this.saveBtn.style.cursor = isSaved ? 'default' : 'pointer';
 	}
 
 	async setState(
@@ -444,6 +586,7 @@ class InfiniteCanvasView extends ItemView {
 		if (!filePath) {
 			this.linkedFile = null;
 			this.leaf.updateHeader();
+			this.syncSaveButtonUi();
 			return;
 		}
 
@@ -461,6 +604,7 @@ class InfiniteCanvasView extends ItemView {
 
 		this.linkedFile = abstract;
 		this.leaf.updateHeader();
+		this.syncSaveButtonUi();
 
 		try {
 			const content = await this.app.vault.read(abstract);
@@ -581,8 +725,8 @@ class InfiniteCanvasView extends ItemView {
 		this.panToggleBtn.style.color = active
 			? 'var(--text-on-accent)'
 			: 'var(--text-normal)';
-		this.panToggleBtn.style.opacity = locked ? '0.85' : '1';
-		this.panToggleBtn.style.cursor = locked ? 'not-allowed' : 'pointer';
+		this.panToggleBtn.style.opacity = '1';
+		this.panToggleBtn.style.cursor = locked ? 'default' : 'pointer';
 	}
 
 	private isAtBaseZoom(): boolean {
@@ -658,6 +802,28 @@ class InfiniteCanvasView extends ItemView {
 			e.stopPropagation();
 		};
 
+		this.saveBtn = bar.createEl('button');
+		this.saveBtn.type = 'button';
+		this.saveBtn.setAttribute('aria-label', 'Save canvas');
+		this.saveBtn.style.padding = '4px 6px';
+		this.saveBtn.style.borderRadius = '6px';
+		this.saveBtn.style.display = 'inline-flex';
+		this.saveBtn.style.alignItems = 'center';
+		this.saveBtn.appendChild(
+			createIconSvg([
+				'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z',
+				'M17 21v-8H7v8',
+				'M7 3v5h8',
+			]),
+		);
+		this.syncSaveButtonUi();
+		this.registerDomEvent(this.saveBtn, 'pointerdown', (e: PointerEvent) => {
+			e.stopPropagation();
+			e.preventDefault();
+			if (this.linkedFile) return;
+			this.promptSaveAsNewFile();
+		});
+
 		this.panToggleBtn = bar.createEl('button');
 		this.panToggleBtn.type = 'button';
 		this.panToggleBtn.setAttribute('aria-label', 'Pan mode');
@@ -684,6 +850,8 @@ class InfiniteCanvasView extends ItemView {
 		const spawnBtn = bar.createEl('button');
 		spawnBtn.type = 'button';
 		spawnBtn.setAttribute('aria-label', 'Spawn');
+		spawnBtn.style.background = 'transparent';
+		spawnBtn.style.color = 'var(--text-normal)';
 		spawnBtn.style.cursor = 'pointer';
 		spawnBtn.style.padding = '4px 6px';
 		spawnBtn.style.borderRadius = '6px';
@@ -842,6 +1010,27 @@ class InfiniteCanvasView extends ItemView {
 		});
 
 		this.registerEvent(
+			this.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
+				if (!(file instanceof TFile)) return;
+				if (this.linkedFile === file || this.linkedFile?.path === oldPath) {
+					this.linkedFile = file;
+					this.leaf.updateHeader();
+					this.syncSaveButtonUi();
+				}
+			}),
+		);
+
+		this.registerEvent(
+			this.app.vault.on('delete', (file: TAbstractFile) => {
+				if (this.linkedFile === file) {
+					this.linkedFile = null;
+					this.leaf.updateHeader();
+					this.syncSaveButtonUi();
+				}
+			}),
+		);
+
+		this.registerEvent(
 			this.app.workspace.on('css-change', () => {
 				this.syncThemeColors();
 				this.startChunkedCacheRebuild();
@@ -933,6 +1122,7 @@ class InfiniteCanvasView extends ItemView {
 		if (this.saveTimer !== null) {
 			window.clearTimeout(this.saveTimer);
 			this.saveTimer = null;
+			await this.flushSaveNow();
 		}
 	}
 
