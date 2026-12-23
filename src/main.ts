@@ -13,11 +13,20 @@ import {
 
 const VIEW_TYPE = 'infinite-canvas-view';
 const DRAW_FORMAT_VERSION = 1;
+const SPATIAL_CELL_SIZE = 256;
 
 type Point = { x: number; y: number; pressure: number };
 type Vec2 = { x: number; y: number };
 
+type Bounds = {
+	minX: number;
+	minY: number;
+	maxX: number;
+	maxY: number;
+};
+
 type StrokeEntry = {
+	id: number;
 	points: Point[];
 	minX: number;
 	minY: number;
@@ -44,12 +53,7 @@ function get2dContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
 	return ctx;
 }
 
-function computeStrokeBounds(points: readonly Point[]): {
-	minX: number;
-	minY: number;
-	maxX: number;
-	maxY: number;
-} {
+function computeStrokeBounds(points: readonly Point[]): Bounds {
 	let minX = Infinity;
 	let minY = Infinity;
 	let maxX = -Infinity;
@@ -69,6 +73,93 @@ function computeStrokeBounds(points: readonly Point[]): {
 	}
 
 	return { minX, minY, maxX, maxY };
+}
+
+function boundsIntersect(a: Bounds, b: Bounds): boolean {
+	return (
+		a.minX <= b.maxX &&
+		a.maxX >= b.minX &&
+		a.minY <= b.maxY &&
+		a.maxY >= b.minY
+	);
+}
+
+class SpatialStrokeGrid {
+	private readonly cellSize: number;
+	private readonly cells = new Map<string, Set<StrokeEntry>>();
+
+	constructor(cellSize = SPATIAL_CELL_SIZE) {
+		this.cellSize = cellSize;
+	}
+
+	private key(cx: number, cy: number): string {
+		return `${cx},${cy}`;
+	}
+
+	clear(): void {
+		this.cells.clear();
+	}
+
+	insert(entry: StrokeEntry, margin = 0): void {
+		const x0 = Math.floor((entry.minX - margin) / this.cellSize);
+		const y0 = Math.floor((entry.minY - margin) / this.cellSize);
+		const x1 = Math.floor((entry.maxX + margin) / this.cellSize);
+		const y1 = Math.floor((entry.maxY + margin) / this.cellSize);
+
+		for (let cx = x0; cx <= x1; cx++) {
+			for (let cy = y0; cy <= y1; cy++) {
+				const k = this.key(cx, cy);
+				let bucket = this.cells.get(k);
+				if (!bucket) {
+					bucket = new Set<StrokeEntry>();
+					this.cells.set(k, bucket);
+				}
+				bucket.add(entry);
+			}
+		}
+	}
+
+	remove(entry: StrokeEntry, margin = 0): void {
+		const x0 = Math.floor((entry.minX - margin) / this.cellSize);
+		const y0 = Math.floor((entry.minY - margin) / this.cellSize);
+		const x1 = Math.floor((entry.maxX + margin) / this.cellSize);
+		const y1 = Math.floor((entry.maxY + margin) / this.cellSize);
+
+		for (let cx = x0; cx <= x1; cx++) {
+			for (let cy = y0; cy <= y1; cy++) {
+				const k = this.key(cx, cy);
+				const bucket = this.cells.get(k);
+				if (!bucket) continue;
+				bucket.delete(entry);
+				if (bucket.size === 0) {
+					this.cells.delete(k);
+				}
+			}
+		}
+	}
+
+	queryBounds(bounds: Bounds): StrokeEntry[] {
+		const x0 = Math.floor(bounds.minX / this.cellSize);
+		const y0 = Math.floor(bounds.minY / this.cellSize);
+		const x1 = Math.floor(bounds.maxX / this.cellSize);
+		const y1 = Math.floor(bounds.maxY / this.cellSize);
+
+		const result: StrokeEntry[] = [];
+		const seen = new Set<number>();
+
+		for (let cx = x0; cx <= x1; cx++) {
+			for (let cy = y0; cy <= y1; cy++) {
+				const bucket = this.cells.get(this.key(cx, cy));
+				if (!bucket) continue;
+				for (const entry of bucket) {
+					if (seen.has(entry.id)) continue;
+					seen.add(entry.id);
+					result.push(entry);
+				}
+			}
+		}
+		return result;
+	}
 }
 
 function createIconSvg(paths: readonly string[], viewBox = '0 0 24 24'): SVGSVGElement {
@@ -433,6 +524,8 @@ class InfiniteCanvasView extends ItemView {
 	private activePrevMid: Vec2 | null = null;
 
 	private strokes: StrokeEntry[] = [];
+	private strokeGrid = new SpatialStrokeGrid(SPATIAL_CELL_SIZE);
+	private nextStrokeId = 1;
 	private current: Point[] | null = null;
 
 	private linkedFile: TFile | null = null;
@@ -458,8 +551,11 @@ class InfiniteCanvasView extends ItemView {
 	private isDrawing = false;
 	private isEraserPointerActive = false;
 	private eraserRadius = 7;
+	private lastEraseX: number | null = null;
+	private lastEraseY: number | null = null;
+	private dirtyEraseBounds: Bounds | null = null;
 	private rafId: number | null = null;
-	private eraseRebuildTimer: number | null = null;
+	private eraseFlushRafId: number | null = null;
 	private dpr = 1;
 
 	private rectLeft = 0;
@@ -493,8 +589,24 @@ class InfiniteCanvasView extends ItemView {
 
 	public refreshSettings(): void {
 		this.syncThemeColors();
+		this.rebuildSpatialGrid();
 		this.rebuildCacheImmediate();
 		this.scheduleRedraw();
+	}
+
+	private getStrokeMargin(): number {
+		return Math.max(12, this.plugin.settings.strokeWidth + 8);
+	}
+
+	private rebuildSpatialGrid(): void {
+		const margin = this.getStrokeMargin();
+		this.strokeGrid.clear();
+		for (let i = 0; i < this.strokes.length; i++) {
+			const entry = this.strokes[i];
+			if (entry) {
+				this.strokeGrid.insert(entry, margin);
+			}
+		}
 	}
 
 	private serializeStrokes(): string {
@@ -617,6 +729,7 @@ class InfiniteCanvasView extends ItemView {
 			const content = await this.app.vault.read(abstract);
 			if (content.trim().length === 0) {
 				this.strokes = [];
+				this.strokeGrid.clear();
 				this.initCache();
 				this.scheduleRedraw();
 				return;
@@ -650,12 +763,17 @@ class InfiniteCanvasView extends ItemView {
 						}
 						if (pts.length > 0) {
 							const bounds = computeStrokeBounds(pts);
-							loadedStrokes.push({ points: pts, ...bounds });
+							loadedStrokes.push({
+								id: this.nextStrokeId++,
+								points: pts,
+								...bounds,
+							});
 						}
 					}
 				}
 			}
 			this.strokes = loadedStrokes;
+			this.rebuildSpatialGrid();
 			this.rebuildCacheImmediate();
 			this.scheduleRedraw();
 		} catch {
@@ -702,6 +820,8 @@ class InfiniteCanvasView extends ItemView {
 			this.isDrawing = false;
 			this.clearActiveStrokeOverlay();
 			this.isEraserPointerActive = false;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.syncEraserVisualState();
 		} else {
 			this.isPanning = false;
@@ -757,6 +877,8 @@ class InfiniteCanvasView extends ItemView {
 			this.isDrawing = false;
 			this.clearActiveStrokeOverlay();
 			this.isEraserPointerActive = false;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.syncEraserVisualState();
 		}
 
@@ -969,6 +1091,8 @@ class InfiniteCanvasView extends ItemView {
 	private resetPointerState(): void {
 		this.isDrawing = false;
 		this.isEraserPointerActive = false;
+		this.lastEraseX = null;
+		this.lastEraseY = null;
 		this.isPanning = false;
 		this.clearActiveStrokeOverlay();
 		this.hoverPos = null;
@@ -1032,6 +1156,7 @@ class InfiniteCanvasView extends ItemView {
 		this.registerEvent(
 			this.app.workspace.on('css-change', () => {
 				this.syncThemeColors();
+				this.rebuildSpatialGrid();
 				this.rebuildCacheImmediate();
 				this.scheduleRedraw();
 			}),
@@ -1065,6 +1190,8 @@ class InfiniteCanvasView extends ItemView {
 			if (this.activePointerId === null) {
 				this.hoverPos = null;
 				this.isEraserPointerActive = false;
+				this.lastEraseX = null;
+				this.lastEraseY = null;
 				this.syncEraserVisualState();
 				this.scheduleRedraw();
 			}
@@ -1119,9 +1246,9 @@ class InfiniteCanvasView extends ItemView {
 			window.cancelAnimationFrame(this.rafId);
 			this.rafId = null;
 		}
-		if (this.eraseRebuildTimer !== null) {
-			window.clearTimeout(this.eraseRebuildTimer);
-			this.eraseRebuildTimer = null;
+		if (this.eraseFlushRafId !== null) {
+			window.cancelAnimationFrame(this.eraseFlushRafId);
+			this.eraseFlushRafId = null;
 		}
 		if (this.saveTimer !== null) {
 			window.clearTimeout(this.saveTimer);
@@ -1160,6 +1287,7 @@ class InfiniteCanvasView extends ItemView {
 		this.cacheH = size;
 		this.cache = this.makeCache(size, size);
 		this.cacheCtx = get2dContext(this.cache);
+		this.dirtyEraseBounds = null;
 	}
 
 	private initActiveOverlay(): void {
@@ -1204,7 +1332,7 @@ class InfiniteCanvasView extends ItemView {
 		}
 
 		this.initCache();
-		const margin = Math.max(12, this.plugin.settings.strokeWidth + 8);
+		const margin = this.getStrokeMargin();
 		if (Number.isFinite(minX)) {
 			this.ensureCacheCovers(
 				minX - margin,
@@ -1222,13 +1350,82 @@ class InfiniteCanvasView extends ItemView {
 		}
 	}
 
-	private scheduleEraseCacheRebuild(): void {
-		if (this.eraseRebuildTimer !== null) return;
-		this.eraseRebuildTimer = window.setTimeout(() => {
-			this.eraseRebuildTimer = null;
-			this.rebuildCacheImmediate();
-			this.scheduleRedraw();
-		}, 16);
+	private mergeDirtyEraseBounds(bounds: Bounds): void {
+		if (!this.dirtyEraseBounds) {
+			this.dirtyEraseBounds = { ...bounds };
+			return;
+		}
+		this.dirtyEraseBounds.minX = Math.min(this.dirtyEraseBounds.minX, bounds.minX);
+		this.dirtyEraseBounds.minY = Math.min(this.dirtyEraseBounds.minY, bounds.minY);
+		this.dirtyEraseBounds.maxX = Math.max(this.dirtyEraseBounds.maxX, bounds.maxX);
+		this.dirtyEraseBounds.maxY = Math.max(this.dirtyEraseBounds.maxY, bounds.maxY);
+	}
+
+	private scheduleEraseCacheFlush(): void {
+		if (this.eraseFlushRafId !== null) return;
+		this.eraseFlushRafId = window.requestAnimationFrame(() => {
+			this.eraseFlushRafId = null;
+			this.flushDirtyEraseCache();
+			this.redraw();
+		});
+	}
+
+	private flushDirtyEraseCache(): void {
+		const dirty = this.dirtyEraseBounds;
+		this.dirtyEraseBounds = null;
+		if (!dirty) return;
+
+		const margin = this.getStrokeMargin();
+		const region: Bounds = {
+			minX: Math.max(this.cacheMinX, dirty.minX - margin),
+			minY: Math.max(this.cacheMinY, dirty.minY - margin),
+			maxX: Math.min(this.cacheMinX + this.cacheW, dirty.maxX + margin),
+			maxY: Math.min(this.cacheMinY + this.cacheH, dirty.maxY + margin),
+		};
+
+		if (region.maxX <= region.minX || region.maxY <= region.minY) return;
+
+		const ctx = this.cacheCtx;
+		const px = (region.minX - this.cacheMinX) * this.dpr;
+		const py = (region.minY - this.cacheMinY) * this.dpr;
+		const pw = (region.maxX - region.minX) * this.dpr;
+		const ph = (region.maxY - region.minY) * this.dpr;
+
+		ctx.save();
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.clearRect(px, py, pw, ph);
+
+		ctx.setTransform(
+			this.dpr,
+			0,
+			0,
+			this.dpr,
+			-this.cacheMinX * this.dpr,
+			-this.cacheMinY * this.dpr,
+		);
+		ctx.beginPath();
+		ctx.rect(
+			region.minX,
+			region.minY,
+			region.maxX - region.minX,
+			region.maxY - region.minY,
+		);
+		ctx.clip();
+
+		const queryRegion: Bounds = {
+			minX: region.minX - margin,
+			minY: region.minY - margin,
+			maxX: region.maxX + margin,
+			maxY: region.maxY + margin,
+		};
+		const candidates = this.strokeGrid.queryBounds(queryRegion);
+		for (let i = 0; i < candidates.length; i++) {
+			const entry = candidates[i];
+			if (!entry) continue;
+			if (!boundsIntersect(entry, queryRegion)) continue;
+			this.renderStroke(ctx, entry.points);
+		}
+		ctx.restore();
 	}
 
 	private ensureCacheCovers(
@@ -1401,6 +1598,8 @@ class InfiniteCanvasView extends ItemView {
 
 	private clearAll(): void {
 		this.strokes = [];
+		this.strokeGrid.clear();
+		this.dirtyEraseBounds = null;
 		this.clearActiveStrokeOverlay();
 		this.offsetX = 0;
 		this.offsetY = 0;
@@ -1412,27 +1611,56 @@ class InfiniteCanvasView extends ItemView {
 	private eraseAt(worldX: number, worldY: number): void {
 		if (!this.isAtBaseZoom() || this.isEffectivePanActive()) return;
 
-		const margin = this.eraserRadius + this.plugin.settings.strokeWidth;
-		const r2 = this.eraserRadius * this.eraserRadius;
-		const initialLen = this.strokes.length;
+		if (this.lastEraseX !== null && this.lastEraseY !== null) {
+			const moveDx = worldX - this.lastEraseX;
+			const moveDy = worldY - this.lastEraseY;
+			if (moveDx * moveDx + moveDy * moveDy < 1.5) {
+				return;
+			}
+		}
+		this.lastEraseX = worldX;
+		this.lastEraseY = worldY;
 
-		this.strokes = this.strokes.filter((entry: StrokeEntry) => {
+		const margin = this.getStrokeMargin();
+		const hitPad = this.eraserRadius + this.plugin.settings.strokeWidth;
+		const r2 = this.eraserRadius * this.eraserRadius;
+
+		const queryBounds: Bounds = {
+			minX: worldX - hitPad,
+			minY: worldY - hitPad,
+			maxX: worldX + hitPad,
+			maxY: worldY + hitPad,
+		};
+
+		const candidates = this.strokeGrid.queryBounds(queryBounds);
+		if (candidates.length === 0) return;
+
+		const toRemoveIds = new Set<number>();
+		let removedDirty: Bounds | null = null;
+
+		for (let c = 0; c < candidates.length; c++) {
+			const entry = candidates[c];
+			if (!entry) continue;
 			if (
-				worldX < entry.minX - margin ||
-				worldX > entry.maxX + margin ||
-				worldY < entry.minY - margin ||
-				worldY > entry.maxY + margin
+				worldX < entry.minX - hitPad ||
+				worldX > entry.maxX + hitPad ||
+				worldY < entry.minY - hitPad ||
+				worldY > entry.maxY + hitPad
 			) {
-				return true;
+				continue;
 			}
 
 			const stroke = entry.points;
+			let hit = false;
 			for (let i = 0; i < stroke.length; i++) {
 				const p = stroke[i];
 				if (!p) continue;
 				const dx = p.x - worldX;
 				const dy = p.y - worldY;
-				if (dx * dx + dy * dy <= r2) return false;
+				if (dx * dx + dy * dy <= r2) {
+					hit = true;
+					break;
+				}
 				if (i > 0) {
 					const prev = stroke[i - 1];
 					if (
@@ -1446,17 +1674,37 @@ class InfiniteCanvasView extends ItemView {
 							p.y,
 						) <= r2
 					) {
-						return false;
+						hit = true;
+						break;
 					}
 				}
 			}
-			return true;
-		});
 
-		if (this.strokes.length !== initialLen) {
-			this.scheduleEraseCacheRebuild();
-			this.scheduleAutoSaveIfLinked();
+			if (hit) {
+				toRemoveIds.add(entry.id);
+				this.strokeGrid.remove(entry, margin);
+				if (!removedDirty) {
+					removedDirty = {
+						minX: entry.minX,
+						minY: entry.minY,
+						maxX: entry.maxX,
+						maxY: entry.maxY,
+					};
+				} else {
+					removedDirty.minX = Math.min(removedDirty.minX, entry.minX);
+					removedDirty.minY = Math.min(removedDirty.minY, entry.minY);
+					removedDirty.maxX = Math.max(removedDirty.maxX, entry.maxX);
+					removedDirty.maxY = Math.max(removedDirty.maxY, entry.maxY);
+				}
+			}
 		}
+
+		if (toRemoveIds.size === 0 || !removedDirty) return;
+
+		this.strokes = this.strokes.filter((entry) => !toRemoveIds.has(entry.id));
+		this.mergeDirtyEraseBounds(removedDirty);
+		this.scheduleEraseCacheFlush();
+		this.scheduleAutoSaveIfLinked();
 	}
 
 	private distToSegmentSquared(
@@ -1467,13 +1715,22 @@ class InfiniteCanvasView extends ItemView {
 		x2: number,
 		y2: number,
 	): number {
-		const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
-		if (l2 === 0) return (px - x1) ** 2 + (py - y1) ** 2;
-		let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2;
-		t = Math.max(0, Math.min(1, t));
-		const projX = x1 + t * (x2 - x1);
-		const projY = y1 + t * (y2 - y1);
-		return (px - projX) ** 2 + (py - projY) ** 2;
+		const vx = x2 - x1;
+		const vy = y2 - y1;
+		const l2 = vx * vx + vy * vy;
+		if (l2 === 0) {
+			const dx = px - x1;
+			const dy = py - y1;
+			return dx * dx + dy * dy;
+		}
+		let t = ((px - x1) * vx + (py - y1) * vy) / l2;
+		if (t < 0) t = 0;
+		else if (t > 1) t = 1;
+		const projX = x1 + t * vx;
+		const projY = y1 + t * vy;
+		const dx = px - projX;
+		const dy = py - projY;
+		return dx * dx + dy * dy;
 	}
 
 	private resize(): void {
@@ -1593,6 +1850,8 @@ class InfiniteCanvasView extends ItemView {
 			}
 			this.isDrawing = false;
 			this.isEraserPointerActive = false;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.clearActiveStrokeOverlay();
 			this.activePointerId = e.pointerId;
 			this.activePointerType = e.pointerType;
@@ -1617,6 +1876,8 @@ class InfiniteCanvasView extends ItemView {
 			this.isPanning = false;
 			this.clearActiveStrokeOverlay();
 			this.isEraserPointerActive = true;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.syncEraserVisualState();
 			if (e.pressure > 0) {
 				const pt = this.screenToWorld(e.clientX, e.clientY, e.pressure, true);
@@ -1632,6 +1893,8 @@ class InfiniteCanvasView extends ItemView {
 			this.activePointerId = e.pointerId;
 			this.activePointerType = e.pointerType;
 			this.isEraserPointerActive = false;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.syncEraserVisualState();
 			this.isDrawing = true;
 			this.clearActiveStrokeOverlay();
@@ -1687,6 +1950,8 @@ class InfiniteCanvasView extends ItemView {
 			this.isDrawing = false;
 			this.clearActiveStrokeOverlay();
 			this.isEraserPointerActive = false;
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 			this.syncEraserVisualState();
 			return;
 		}
@@ -1708,6 +1973,9 @@ class InfiniteCanvasView extends ItemView {
 			this.scheduleRedraw();
 			return;
 		}
+
+		this.lastEraseX = null;
+		this.lastEraseY = null;
 
 		if (!this.isDrawing || !this.current) {
 			if (eraserChanged) {
@@ -1751,6 +2019,10 @@ class InfiniteCanvasView extends ItemView {
 			this.isEraserPointerActive = eraserStillHeld;
 			this.syncEraserVisualState();
 			this.scheduleRedraw();
+		}
+		if (!eraserStillHeld) {
+			this.lastEraseX = null;
+			this.lastEraseY = null;
 		}
 
 		if (this.isDrawing) {
@@ -1799,15 +2071,21 @@ class InfiniteCanvasView extends ItemView {
 
 	private commitStroke(points: Point[]): void {
 		const bounds = computeStrokeBounds(points);
-		const r = Math.max(12, this.plugin.settings.strokeWidth + 8);
+		const margin = this.getStrokeMargin();
 		this.ensureCacheCovers(
-			bounds.minX - r,
-			bounds.minY - r,
-			bounds.maxX + r,
-			bounds.maxY + r,
+			bounds.minX - margin,
+			bounds.minY - margin,
+			bounds.maxX + margin,
+			bounds.maxY + margin,
 		);
 		this.drawStrokeIntoCache(points);
-		this.strokes.push({ points, ...bounds });
+		const entry: StrokeEntry = {
+			id: this.nextStrokeId++,
+			points,
+			...bounds,
+		};
+		this.strokes.push(entry);
+		this.strokeGrid.insert(entry, margin);
 		this.scheduleAutoSaveIfLinked();
 	}
 
@@ -1857,6 +2135,10 @@ class InfiniteCanvasView extends ItemView {
 
 	private redraw(): void {
 		this.rafId = null;
+
+		if (this.dirtyEraseBounds && this.eraseFlushRafId === null) {
+			this.flushDirtyEraseCache();
+		}
 
 		const ctx = this.ctx;
 		const dpr = this.dpr;
